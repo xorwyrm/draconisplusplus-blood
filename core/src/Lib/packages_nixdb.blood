@@ -1,0 +1,848 @@
+/// Read-only access to the Nix database for `drac.packages`.
+///
+/// The database lives in WAL mode and is owned by root, so its `-shm` and `-wal`
+/// files cannot be opened for writing. This reader maps the existing WAL index
+/// (the read-only `-shm` file) onto the mapped main and WAL files and touches
+/// only the B-tree pages the profile queries need.
+namespace drac.packages
+
+priv const NIX_DB_PATH: str = "/nix/var/nix/db/db.sqlite"
+priv const NIX_WAL_PATH: str = "/nix/var/nix/db/db.sqlite-wal"
+priv const NIX_SHM_PATH: str = "/nix/var/nix/db/db.sqlite-shm"
+priv const NIX_QUERY_PATH: str = "SELECT id FROM ValidPaths WHERE path = ?1"
+priv const NIX_QUERY_REFS: str = "SELECT v.path FROM Refs r JOIN ValidPaths v ON v.id = r.reference WHERE r.referrer = ?1 AND r.reference != ?1"
+
+priv fn nix_corrupt_err() -> drac.Error {
+    drac.Error.new(.ApiUnavailable, "Failed to read Nix profile references: database disk image is malformed")
+}
+
+priv fn nix_prepare_err(query: str, text: str) -> drac.Error {
+    drac.Error.new(.ApiUnavailable, "Failed to prepare query '$query': $text")
+}
+
+priv const PAGE_INTERIOR_INDEX: u8 = 0x02
+priv const PAGE_INTERIOR_TABLE: u8 = 0x05
+priv const PAGE_LEAF_INDEX: u8 = 0x0a
+priv const PAGE_LEAF_TABLE: u8 = 0x0d
+
+priv const SHM_REGION_BYTES: u64 = 32_768
+priv const SHM_PAGES: u64 = 4096
+priv const SHM_FIRST: u64 = 4062
+priv const SHM_HASH_AT: u64 = 16_384
+priv const SHM_PREFIX: u64 = 136
+priv const SHM_SLOTS: u64 = 8192
+priv const WAL_HEADER_LEN: u64 = 32
+priv const WAL_FRAME_HEADER_LEN: u64 = 24
+
+priv struct NixDb {
+    main: [u8]
+    wal: [u8]
+    shm: Vec<u8>
+    has_wal: bool
+    use_shm: bool
+    frames: Map<u32, u64>
+    page_size: u64
+    usable: u64
+    page_count: u64
+    wal_stride: u64
+    mx_frame: u64
+}
+
+@derive(Copy)
+priv struct NixSchema {
+    valid_paths: u32
+    path_index: u32
+    refs_index: u32
+}
+
+@derive(Copy)
+priv struct NixPageHead {
+    kind: u8
+    hdr: u64
+    first: u64
+    count: u64
+}
+
+priv fn nix_page_head(page: [u8], pg: u32) -> NixPageHead fails { drac.Error } {
+    let hdr = if pg == 1 { 100u64 } else { 0u64 }
+    if hdr + 8 > page.len() {
+        fail nix_corrupt_err()
+    }
+    let kind = page[hdr]
+    let interior = kind == PAGE_INTERIOR_INDEX || kind == PAGE_INTERIOR_TABLE
+    if !interior && kind != PAGE_LEAF_INDEX && kind != PAGE_LEAF_TABLE {
+        fail nix_corrupt_err()
+    }
+    let first = hdr + if interior { 12u64 } else { 8u64 }
+    if first + 2 > page.len() {
+        fail nix_corrupt_err()
+    }
+    let count = std.bytes.load_u16_be(page, hdr + 3).to_u64()
+    if count > (page.len() - first) / 2 {
+        fail nix_corrupt_err()
+    }
+    NixPageHead { kind: kind, hdr: hdr, first: first, count: count }
+}
+
+priv fn nix_cell_off(page: [u8], head: NixPageHead, i: u64) -> u64 fails { drac.Error } {
+    if i >= head.count {
+        fail nix_corrupt_err()
+    }
+    std.bytes.load_u16_be(page, head.first + i * 2).to_u64()
+}
+
+priv fn nix_right_child(page: [u8], head: NixPageHead) -> u32 fails { drac.Error } {
+    if head.hdr + 12 > page.len() {
+        fail nix_corrupt_err()
+    }
+    std.bytes.load_u32_be(page, head.hdr + 8)
+}
+
+priv fn nix_cell_child(page: [u8], off: u64) -> u32 fails { drac.Error } {
+    if off + 4 > page.len() {
+        fail nix_corrupt_err()
+    }
+    std.bytes.load_u32_be(page, off)
+}
+
+priv fn close_read_map(move m: std.ReadMap) {
+    std.ReadMap.close(move m) catch { _ => () }
+}
+
+priv fn nix_query_err(e: bsqlite.Error) -> drac.Error {
+    let text = match e {
+        .InvalidHeader | .Corrupt | .Truncated => "database disk image is malformed"
+        .Busy => "database is locked"
+        .Full => "database or disk is full"
+        .Io => "disk I/O error"
+        .Unsupported => "unsupported file format"
+        .Sql { .. } => "syntax error"
+        .NotFound => "no such table"
+        _ => "database error"
+    }
+    drac.Error.new(.ApiUnavailable, "Failed to read Nix profile references: $text")
+}
+
+priv fn nix_open_text(e: bsqlite.Error) -> str {
+    match e {
+        .InvalidHeader | .Corrupt | .Truncated => "file is not a database"
+        .Busy => "database is locked"
+        .Full => "database or disk is full"
+        .Io => "unable to open database file"
+        .NotFound => "unable to open database file"
+        .Unsupported => "unsupported file format"
+        _ => "unable to open database file"
+    }
+}
+
+priv fn nix_shm_region(frame: u64) -> u64 { (frame + SHM_PAGES - SHM_FIRST - 1) / SHM_PAGES }
+
+priv fn nix_find_in_region(db: NixDb, part: u64, page: u32) -> Option<u64> fails { drac.Error } {
+    let base = part * SHM_REGION_BYTES
+    let shm = db.shm.view_of()
+    if base + SHM_REGION_BYTES > shm.len() { fail nix_corrupt_err() }
+    let hash_at = base + SHM_HASH_AT
+    let zero = if part == 0 { 0u64 } else { SHM_FIRST + (part - 1) * SHM_PAGES }
+    let cap = if part == 0 { SHM_FIRST } else { SHM_PAGES }
+    let pgnos = base + if part == 0 { SHM_PREFIX } else { 0u64 }
+    let h = (page.to_u64() * 383) & (SHM_SLOTS - 1)
+    let best = 0u64
+    let probes = 0u64
+    let open = false
+    while probes < SHM_SLOTS {
+        let slot = std.bytes.load_u16_le(shm, hash_at + h * 2).to_u64()
+        if slot == 0 {
+            open = true
+            break
+        }
+        if slot > cap { fail nix_corrupt_err() }
+        let frame = zero + slot
+        if frame <= db.mx_frame {
+            let at = pgnos + (slot - 1) * 4
+            if std.bytes.load_u32_le(shm, at) == page {
+                if frame > best { best = frame }
+            }
+        }
+        h = (h + 1) & (SHM_SLOTS - 1)
+        probes += 1
+    }
+    if !open { fail nix_corrupt_err() }
+    if best != 0 { .Some(best) } else { .None }
+}
+
+priv fn nix_wal_frame(db: NixDb, page: u32) -> Option<u64> fails { drac.Error } {
+    if !db.has_wal || db.mx_frame == 0 { return .None }
+    if !db.use_shm {
+        return db.frames.lookup(page)
+    }
+    let part = nix_shm_region(db.mx_frame)
+    loop {
+        match nix_find_in_region(db, part, page)? {
+            .Some(f) => return .Some(f)
+            .None => ()
+        }
+        if part == 0 { break }
+        part -= 1
+    }
+    .None
+}
+
+priv fn nix_page(db: NixDb, page: u32) -> [u8] fails { drac.Error } {
+    if page == 0 || page.to_u64() > db.page_count {
+        fail nix_corrupt_err()
+    }
+    match nix_wal_frame(db, page)? {
+        .Some(frame) => {
+            let off = WAL_HEADER_LEN + (frame - 1) * db.wal_stride + WAL_FRAME_HEADER_LEN
+            if off > db.wal.len() || db.page_size > db.wal.len() - off {
+                fail nix_corrupt_err()
+            }
+            db.wal[off..(off + db.page_size)]
+        }
+        .None => {
+            let off = (page.to_u64() - 1) * db.page_size
+            if off > db.main.len() || db.page_size > db.main.len() - off {
+                fail nix_corrupt_err()
+            }
+            db.main[off..(off + db.page_size)]
+        }
+    }
+}
+
+priv fn nix_load_payload(db: NixDb, page: [u8], payload_off: u64, total: u64, local: u64, mut out: std.bytes.Bytes) -> () fails { drac.Error } {
+    out.clear()
+    if total > 1_000_000_000 || local > total || payload_off > page.len() || local > page.len() - payload_off {
+        fail nix_corrupt_err()
+    }
+    if total > db.page_count * db.usable {
+        fail nix_corrupt_err()
+    }
+    out.push_bytes(page[payload_off..(payload_off + local)])
+    if local == total { return }
+    if payload_off + local + 4 > page.len() {
+        fail nix_corrupt_err()
+    }
+    let next = std.bytes.load_u32_be(page, payload_off + local)
+    let remaining = total - local
+    let cap = db.usable - 4
+    let seen: Set<u32> = Set.new()
+    while remaining > 0 {
+        if next == 0 || next.to_u64() > db.page_count {
+            fail nix_corrupt_err()
+        }
+        if !seen.insert(next) {
+            fail nix_corrupt_err()
+        }
+        let ov = nix_page(db, next)?
+        let take = if remaining < cap { remaining } else { cap }
+        out.push_bytes(ov[4..(4 + take)])
+        remaining -= take
+        if remaining > 0 {
+            next = std.bytes.load_u32_be(ov, 0)
+        }
+    }
+}
+
+priv fn nix_decode_col(payload: [u8], col: u64, affinity: bsqlite.Affinity) -> bsqlite.Val fails { drac.Error } {
+    bsqlite.internal.decode_local_col(payload, col, affinity, bsqlite.Val.Null) catch { e => fail nix_query_err(e) }
+}
+
+priv fn nix_val_text(payload: [u8], v: bsqlite.Val) -> Option<str> fails { drac.Error } {
+    match v {
+        .Text { off, len } => {
+            let a = off.to_u64()
+            let b = a + len.to_u64()
+            if b > payload.len() {
+                fail nix_corrupt_err()
+            }
+            let s = std.text.from_utf8_slice(payload[a..b]) catch { std.Malformed { .. } => fail drac.Error.new(.ApiUnavailable, "Failed to read Nix profile references: invalid UTF-8") }
+            .Some(s)
+        }
+        _ => .None
+    }
+}
+
+priv fn nix_val_int(v: bsqlite.Val) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn nix_index_cell_payload(db: NixDb, page: [u8], off: u64, interior: bool, mut payload: std.bytes.Bytes) -> () fails { drac.Error } {
+    if interior {
+        let c = bsqlite.internal.index_interior_cell(page, off, db.usable) catch { e => fail nix_query_err(e) }
+        nix_load_payload(db, page, c.payload_off, c.total, c.local, mut payload)?
+    } else {
+        let c = bsqlite.internal.index_leaf_cell(page, off, db.usable) catch { e => fail nix_query_err(e) }
+        nix_load_payload(db, page, c.payload_off, c.total, c.local, mut payload)?
+    }
+}
+
+priv fn nix_cmp_path_cell(payload: [u8], target: str) -> i32 fails { drac.Error } {
+    let v = nix_decode_col(payload, 0, .Text)?
+    match v {
+        .Text { off, len } => {
+            let a = off.to_u64()
+            let b = a + len.to_u64()
+            if b > payload.len() {
+                fail nix_corrupt_err()
+            }
+            let bytes = payload[a..b]
+            let n = if bytes.len() < target.len() { bytes.len() } else { target.len() }
+            for i in 0..n {
+                let x = bytes[i]
+                let y = target.byte(i)
+                if x != y { return if x < y { -1 } else { 1 } }
+            }
+            if bytes.len() < target.len() { -1 } else if bytes.len() > target.len() { 1 } else { 0 }
+        }
+        _ => -1
+    }
+}
+
+priv fn nix_cell_first_int(payload: [u8]) -> i64 fails { drac.Error } {
+    let v = nix_decode_col(payload, 0, .Integer)?
+    nix_val_int(v) ?? 0
+}
+
+priv fn nix_cell_two_ints(payload: [u8]) -> (i64, i64) fails { drac.Error } {
+    let a = nix_decode_col(payload, 0, .Integer)?
+    let b = nix_decode_col(payload, 1, .Integer)?
+    (nix_val_int(a) ?? 0, nix_val_int(b) ?? 0)
+}
+
+priv fn nix_read_schema(db: NixDb, mut payload: std.bytes.Bytes) -> NixSchema fails { drac.Error } {
+    let valid_paths = 0u32
+    let path_index = 0u32
+    let refs_index = 0u32
+    let stack: Vec<(u32, u32)> = [(1u32, 0u32)]
+    let budget = db.page_count + 1
+    while stack.len() > 0 {
+        let (pg, depth) = stack.pop() ?? (0u32, 0u32)
+        if pg == 0 { break }
+        if depth > 64 || budget == 0 { fail nix_corrupt_err() }
+        budget -= 1
+        let page = nix_page(db, pg)?
+        let head = nix_page_head(page, pg)?
+        if head.kind == PAGE_LEAF_TABLE {
+            for i in 0..head.count {
+                let off = nix_cell_off(page, head, i)?
+                let cell = bsqlite.internal.table_leaf_cell(page, off, db.usable) catch { e => fail nix_query_err(e) }
+                nix_load_payload(db, page, cell.payload_off, cell.total, cell.local, mut payload)?
+                let pl = payload.view_of()
+                let ty_val = nix_decode_col(pl, 0, .Text)?
+                let name_val = nix_decode_col(pl, 1, .Text)?
+                let root_val = nix_decode_col(pl, 3, .Integer)?
+                let ty = nix_val_text(pl, ty_val)?
+                let name = nix_val_text(pl, name_val)?
+                let root = nix_val_int(root_val) ?? 0
+                if root <= 0 || root > 0xffff_ffffi64 { continue }
+                if ty is .Some(t) && name is .Some(n) {
+                    if t == "table" && n == "ValidPaths" { valid_paths = root.to_u32() }
+                    else if t == "index" && n == "sqlite_autoindex_ValidPaths_1" { path_index = root.to_u32() }
+                    else if t == "index" && n == "sqlite_autoindex_Refs_1" { refs_index = root.to_u32() }
+                }
+            }
+        } else if head.kind == PAGE_INTERIOR_TABLE {
+            for i in 0..head.count {
+                let off = nix_cell_off(page, head, i)?
+                let child = nix_cell_child(page, off)?
+                stack.push((child, depth + 1))
+            }
+            let right = nix_right_child(page, head)?
+            stack.push((right, depth + 1))
+        } else {
+            fail nix_corrupt_err()
+        }
+    }
+    if valid_paths == 0 || path_index == 0 {
+        fail nix_prepare_err(NIX_QUERY_PATH, "no such table: ValidPaths")
+    }
+    if refs_index == 0 {
+        fail nix_prepare_err(NIX_QUERY_REFS, "no such table: Refs")
+    }
+    NixSchema { valid_paths, path_index, refs_index }
+}
+
+priv fn nix_find_path_id(db: NixDb, root: u32, path: str, mut payload: std.bytes.Bytes) -> Option<i64> fails { drac.Error } {
+    let pg = root
+    let depth = 0u64
+    while depth < 64 {
+        depth += 1
+        let page = nix_page(db, pg)?
+        let head = nix_page_head(page, pg)?
+        let kind = head.kind
+        let count = head.count
+        if kind == PAGE_LEAF_INDEX {
+            let lo = 0u64
+            let hi = count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let off = nix_cell_off(page, head, mid)?
+                nix_index_cell_payload(db, page, off, false, mut payload)?
+                let cmp = nix_cmp_path_cell(payload.view_of(), path)?
+                if cmp < 0 { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < count {
+                let off = nix_cell_off(page, head, lo)?
+                nix_index_cell_payload(db, page, off, false, mut payload)?
+                let pl = payload.view_of()
+                let cmp = nix_cmp_path_cell(pl, path)?
+                if cmp == 0 {
+                    let v = nix_decode_col(pl, 1, .Integer)?
+                    return nix_val_int(v)
+                }
+            }
+            return .None
+        } else if kind == PAGE_INTERIOR_INDEX {
+            let lo = 0u64
+            let hi = count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let off = nix_cell_off(page, head, mid)?
+                nix_index_cell_payload(db, page, off, true, mut payload)?
+                let cmp = nix_cmp_path_cell(payload.view_of(), path)?
+                if cmp < 0 { lo = mid + 1 } else { hi = mid }
+            }
+            let next = 0u32
+            if lo < count {
+                let off = nix_cell_off(page, head, lo)?
+                let child = nix_cell_child(page, off)?
+                nix_index_cell_payload(db, page, off, true, mut payload)?
+                let pl = payload.view_of()
+                let cmp = nix_cmp_path_cell(pl, path)?
+                if cmp == 0 {
+                    let v = nix_decode_col(pl, 1, .Integer)?
+                    return nix_val_int(v)
+                }
+                next = child
+            } else {
+                next = nix_right_child(page, head)?
+            }
+            pg = next
+        } else {
+            fail nix_corrupt_err()
+        }
+    }
+    fail nix_corrupt_err()
+}
+
+priv fn nix_collect_refs(db: NixDb, pg: u32, target: i64, depth: u64, mut budget: u64, mut out: Vec<i64>, mut payload: std.bytes.Bytes) -> () fails { drac.Error } {
+    if depth > 64 || budget == 0 {
+        fail nix_corrupt_err()
+    }
+    budget -= 1
+    let page = nix_page(db, pg)?
+    let head = nix_page_head(page, pg)?
+    let kind = head.kind
+    let count = head.count
+    if kind == PAGE_LEAF_INDEX {
+        let lo = 0u64
+        let hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let off = nix_cell_off(page, head, mid)?
+            nix_index_cell_payload(db, page, off, false, mut payload)?
+            let c0 = nix_cell_first_int(payload.view_of())?
+            if c0 < target { lo = mid + 1 } else { hi = mid }
+        }
+        let i = lo
+        while i < count {
+            let off = nix_cell_off(page, head, i)?
+            nix_index_cell_payload(db, page, off, false, mut payload)?
+            let (c0, c1) = nix_cell_two_ints(payload.view_of())?
+            if c0 != target { break }
+            if c1 != target { out.push(c1) }
+            i += 1
+        }
+        return
+    } else if kind == PAGE_INTERIOR_INDEX {
+        // Cells below `target` lead nowhere; start at the first that isn't.
+        let lo = 0u64
+        let hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let off = nix_cell_off(page, head, mid)?
+            nix_index_cell_payload(db, page, off, true, mut payload)?
+            if nix_cell_first_int(payload.view_of())? < target { lo = mid + 1 } else { hi = mid }
+        }
+        let stop = false
+        let i = lo
+        while i < count {
+            let off = nix_cell_off(page, head, i)?
+            let child = nix_cell_child(page, off)?
+            nix_index_cell_payload(db, page, off, true, mut payload)?
+            let (c0, c1) = nix_cell_two_ints(payload.view_of())?
+            nix_collect_refs(db, child, target, depth + 1, mut budget, mut out, mut payload)?
+            if c0 == target {
+                if c1 != target { out.push(c1) }
+            } else if c0 > target {
+                stop = true
+                break
+            }
+            i += 1
+        }
+        if !stop {
+            let right = nix_right_child(page, head)?
+            nix_collect_refs(db, right, target, depth + 1, mut budget, mut out, mut payload)?
+        }
+    } else {
+        fail nix_corrupt_err()
+    }
+}
+
+/// Reads the table's leaf pages, which lie all over a large file: half the cost of faulting each in.
+priv struct LeafReader {
+    /// The database's descriptor, or -1.
+    raw: i32
+    /// How deep the leaves are, once one was reached.
+    depth: u64
+    page: u32
+    bytes: Vec<u8>
+}
+
+/// Whether `leaves.bytes` now holds `page`, which the log doesn't replace.
+priv fn read_leaf(db: NixDb, mut leaves: LeafReader, page: u32) -> bool needs { std.os.Libc } fails { drac.Error } {
+    if leaves.page == page { return true }
+    if page == 0 || page.to_u64() > db.page_count || nix_wal_frame(db, page)? is .Some(_) { return false }
+    if leaves.raw < 0 { return false }
+    leaves.page = 0
+    let at = (page.to_u64() - 1) * db.page_size
+    let got = std.os.Libc.pread(leaves.raw, mut leaves.bytes, at.to_i64()) catch { std.os.Errno { .. } => return false }
+    if got != db.page_size.to_i64() { return false }
+    leaves.page = page
+    true
+}
+
+priv fn nix_find_path_by_id(db: NixDb, root: u32, target: i64, mut leaves: LeafReader, mut payload: std.bytes.Bytes) -> Option<(u64, u64)> needs { std.os.Libc } fails { drac.Error } {
+    let pg = root
+    let depth = 0u64
+    while depth < 64 {
+        depth += 1
+        let in_buffer = depth == leaves.depth && read_leaf(db, mut leaves, pg)?
+        let page = if in_buffer { leaves.bytes[0..db.page_size] } else { nix_page(db, pg)? }
+        let head = nix_page_head(page, pg)?
+        let kind = head.kind
+        let count = head.count
+        if kind == PAGE_LEAF_TABLE {
+            leaves.depth = depth
+            let lo = 0u64
+            let hi = count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let off = nix_cell_off(page, head, mid)?
+                let cell = bsqlite.internal.table_leaf_cell(page, off, db.usable) catch { e => fail nix_query_err(e) }
+                if cell.rowid < target { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < count {
+                let off = nix_cell_off(page, head, lo)?
+                let cell = bsqlite.internal.table_leaf_cell(page, off, db.usable) catch { e => fail nix_query_err(e) }
+                if cell.rowid == target {
+                    nix_load_payload(db, page, cell.payload_off, cell.total, cell.local, mut payload)?
+                    let pl = payload.view_of()
+                    let v = nix_decode_col(pl, 1, .Text)?
+                    match v {
+                        .Text { off, len } => {
+                            let a = off.to_u64()
+                            let b = a + len.to_u64()
+                            if b > pl.len() { fail nix_corrupt_err() }
+                            return .Some((a, b))
+                        }
+                        _ => return .None
+                    }
+                }
+            }
+            return .None
+        } else if kind == PAGE_INTERIOR_TABLE {
+            let lo = 0u64
+            let hi = count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let off = nix_cell_off(page, head, mid)?
+                let key = bsqlite.internal.interior_table_key(page, off) catch { e => fail nix_query_err(e) }
+                if key < target { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < count {
+                let off = nix_cell_off(page, head, lo)?
+                pg = nix_cell_child(page, off)?
+            } else {
+                pg = nix_right_child(page, head)?
+            }
+        } else {
+            fail nix_corrupt_err()
+        }
+    }
+    fail nix_corrupt_err()
+}
+
+priv fn nix_init(mut db: NixDb, shm_path: str) -> () needs { std.sys.Fs } fails { drac.Error } {
+    if db.main.len() == 0 {
+        fail nix_prepare_err(NIX_QUERY_PATH, "no such table: ValidPaths")
+    }
+    if db.main.len() < 100 {
+        fail nix_prepare_err(NIX_QUERY_PATH, "file is not a database")
+    }
+    let h = bsqlite.internal.parse_header(db.main[0..100]) catch { e => fail nix_prepare_err(NIX_QUERY_PATH, nix_open_text(e)) }
+    db.page_size = h.page_size
+    db.usable = h.page_size - h.reserved.to_u64()
+    db.page_count = if h.page_count != 0 { h.page_count } else { db.main.len() / h.page_size }
+    if h.page_count != 0 && h.page_count > db.main.len() / h.page_size {
+        fail nix_prepare_err(NIX_QUERY_PATH, "database disk image is malformed")
+    }
+
+    if db.wal.len() < WAL_HEADER_LEN { return }
+    let wh = bsqlite.internal.parse_wal_header(db.wal[0..WAL_HEADER_LEN]) catch { _ => return }
+    if wh.page_size != db.page_size { return }
+    let stride = WAL_FRAME_HEADER_LEN + db.page_size
+    let actual_frames = (db.wal.len() - WAL_HEADER_LEN) / stride
+    db.wal_stride = stride
+
+    let shm_bytes = std.sys.Fs.read(shm_path) catch { _ => Vec.new() }
+    if nix_shm_valid(shm_bytes.view_of(), wh, db.page_size, actual_frames) {
+        let mx = std.bytes.load_u32_le(shm_bytes.view_of(), 16).to_u64()
+        let np = std.bytes.load_u32_le(shm_bytes.view_of(), 20).to_u64()
+        db.shm = shm_bytes
+        db.has_wal = true
+        db.use_shm = true
+        db.mx_frame = mx
+        if np != 0 { db.page_count = np }
+        return
+    }
+
+    // No usable shared-memory index: scan the mapped WAL's frames directly.
+    let r = bsqlite.Rolling {
+        header: wh,
+        checked: 0u32,
+        sum: bsqlite.Pair { a: wh.cksum1, b: wh.cksum2 },
+        committed: bsqlite.Frontier { frames: 0u32, pages: 0u32, sum: bsqlite.Pair { a: wh.cksum1, b: wh.cksum2 } },
+    }
+    let pages: Vec<u32> = []
+    let at = WAL_HEADER_LEN
+    while at + stride <= db.wal.len() {
+        let frame = db.wal[at..(at + stride)]
+        let checked = bsqlite.internal.check_frame(mut r, frame) catch { _ => .None }
+        if checked is .None { break }
+        pages.push(std.bytes.load_u32_be(frame, 0))
+        at += stride
+    }
+    let committed = r.committed.frames.to_u64()
+    let frames: Map<u32, u64> = Map.new()
+    let k = 0u64
+    while k < committed && k < pages.len() {
+        frames.insert(pages[k], k + 1)
+        k += 1
+    }
+    db.has_wal = true
+    db.use_shm = false
+    db.mx_frame = committed
+    db.frames = frames
+    if r.committed.pages != 0 { db.page_count = r.committed.pages.to_u64() }
+}
+
+priv fn nix_shm_valid(shm: [u8], wh: bsqlite.WalHeader, page_size: u64, actual_frames: u64) -> bool {
+    if shm.len() < SHM_REGION_BYTES { return false }
+    if std.bytes.load_u32_le(shm, 0) != 3_007_000u32 { return false }
+    if shm[12] != 1u8 { return false }
+    if (shm[13] != 0u8) != wh.big_endian { return false }
+    let raw_ps = std.bytes.load_u16_le(shm, 14).to_u64()
+    let ps = if raw_ps == 1 { 65_536u64 } else { raw_ps }
+    if ps != page_size { return false }
+    let mx = std.bytes.load_u32_le(shm, 16).to_u64()
+    if mx > actual_frames { return false }
+    let np = std.bytes.load_u32_le(shm, 20).to_u64()
+    if mx != 0 && np == 0 { return false }
+    if std.bytes.load_u32_be(shm, 32) != wh.salt1 || std.bytes.load_u32_be(shm, 36) != wh.salt2 { return false }
+    let (c1, c2) = bsqlite.internal.wal_cksum(shm[0..40], 0u32, 0u32, false)
+    if std.bytes.load_u32_le(shm, 40) != c1 || std.bytes.load_u32_le(shm, 44) != c2 { return false }
+    for i in 0..48 {
+        if shm[i] != shm[48 + i] { return false }
+    }
+    if mx != 0 && shm.len() < (nix_shm_region(mx) + 1) * SHM_REGION_BYTES { return false }
+    true
+}
+
+priv fn nix_last_slash_bytes(path: [u8]) -> u64 {
+    let i = path.len()
+    while i > 0 {
+        if path[i - 1] == '/' { return i }
+        i -= 1
+    }
+    0u64
+}
+
+priv fn nix_bytes_eq(s: [u8], pat: str) -> bool {
+    if s.len() != pat.len() { return false }
+    for i in 0..pat.len() {
+        if s[i] != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn nix_bytes_ends_with(s: [u8], pat: str) -> bool {
+    if pat.len() > s.len() { return false }
+    let start = s.len() - pat.len()
+    for i in 0..pat.len() {
+        if s[start + i] != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn nix_suffix_len_bytes(name: [u8]) -> u64 {
+    let suffixes: [str; 9] = ["-man", "-doc", "-info", "-devdoc", "-bin", "-dev", "-lib", "-out", "-terminfo"]
+    for s in suffixes {
+        if nix_bytes_ends_with(name, s) { return s.len() }
+    }
+    0u64
+}
+
+/// The user's Nix profiles. Each links to a store path, whose contents never change, so these
+/// links alone decide the count.
+priv fn nix_profiles() -> Vec<str> needs { std.sys.Env } {
+    let profiles: Vec<str> = ["/run/current-system/sw", "/nix/var/nix/profiles/default"]
+    if std.sys.Env.var("USER") is .Some(user) {
+        profiles.push(std.path.join("/etc/profiles/per-user", user))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        profiles.push(std.path.join(home, ".nix-profile"))
+    }
+    profiles
+}
+
+/// `path` with every link followed, or `None` when it leads nowhere. The kernel has the answer for an
+/// open file; asking for that beats reading each link on the way.
+priv fn resolve_profile(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.os.open(path, 0o10000000 | std.os.O_CLOEXEC, 0) catch { // O_PATH
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            return try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let link = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    try { .Some(std.sys.Fs.read_link(link)?) } catch { std.sys.IoError { .. } => {
+        try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+    } }
+}
+
+/// The uncached Nix package count: distinct packages reachable from the user's
+/// Nix profiles, expanding nested profile environments.
+priv fn count_nix_uncached() -> u64 needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { drac.Error } {
+    let pending: Vec<str> = []
+    for profile in nix_profiles() {
+        let .Some(resolved) = resolve_profile(profile) else { continue }
+        if !resolved.starts_with("/nix/store/") { continue }
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))) {
+            .Ok(_) => pending.push(resolved),
+            .Err(_) => ()
+        }
+    }
+    if pending.len() == 0 {
+        fail drac.Error.new(.NotFound, "No Nix profiles found")
+    }
+
+    let main_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(NIX_DB_PATH)) catch { e => {
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(NIX_DB_PATH))) {
+            .Ok(st) => {
+                if st.kind is .Dir {
+                    fail drac.Error.new(.ApiUnavailable, "Failed to open database '$NIX_DB_PATH': disk I/O error")
+                }
+                if st.kind is .File && st.len == 0 {
+                    return nix_run([], [], NIX_SHM_PATH, mut pending)?
+                }
+            }
+            .Err(_) => ()
+        }
+        let _ = e
+        fail drac.Error.new(.ApiUnavailable, "Failed to open database '$NIX_DB_PATH': unable to open database file")
+    } }
+    defer close_read_map(move main_map)
+    let _ = main_map.advise(.Random) catch { _ => () }
+    let main_view = main_map.view_of()
+
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(NIX_WAL_PATH))) {
+        .Ok(st) => {
+            if st.len > 0 {
+                match (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(NIX_WAL_PATH))) {
+                    .Ok(wal_map) => {
+                        defer close_read_map(move wal_map)
+                        nix_run(main_view, wal_map.view_of(), NIX_SHM_PATH, mut pending)?
+                    }
+                    .Err(_) => nix_run(main_view, [], NIX_SHM_PATH, mut pending)?
+                }
+            } else {
+                nix_run(main_view, [], NIX_SHM_PATH, mut pending)?
+            }
+        }
+        .Err(_) => nix_run(main_view, [], NIX_SHM_PATH, mut pending)?
+    }
+}
+
+priv fn nix_take_path(path_bytes: [u8], mut pending: Vec<str>, mut packages: Set<str>) -> () fails { drac.Error } {
+    std.bytes.validate_utf8(path_bytes) catch { std.Malformed { .. } => fail drac.Error.new(.ApiUnavailable, "Failed to read Nix profile references: invalid UTF-8") }
+    let base_start = nix_last_slash_bytes(path_bytes)
+    if path_bytes.len() - base_start <= 33 { return }
+    let name_start = base_start + 33
+    if (path_bytes[name_start] & 0xC0u8) == 0x80u8 { return }
+    let name = path_bytes[name_start..]
+    let is_env = nix_bytes_eq(name, "system-path") || nix_bytes_eq(name, "home-manager-path") || nix_bytes_eq(name, "user-environment") || nix_bytes_eq(name, "profile")
+    if is_env {
+        let path = std.text.from_utf8_slice(path_bytes) catch { std.Malformed { .. } => fail drac.Error.new(.ApiUnavailable, "Failed to read Nix profile references: invalid UTF-8") }
+        pending.push(path)
+        return
+    }
+    let slen = nix_suffix_len_bytes(name)
+    let end = name_start + (name.len() - slen)
+    let pkg = std.text.from_utf8_slice(path_bytes[name_start..end]) catch { std.Malformed { .. } => fail drac.Error.new(.ApiUnavailable, "Failed to read Nix profile references: invalid UTF-8") }
+    let _ = packages.insert(pkg)
+}
+
+priv fn nix_run(main: [u8], wal: [u8], shm_path: str, mut pending: Vec<str>) -> u64 needs { std.sys.Fs, std.os.Libc } fails { drac.Error } {
+    let db = NixDb {
+        main: main, wal: wal, shm: [], has_wal: false, use_shm: false, frames: Map.new(),
+        page_size: 0, usable: 0, page_count: 0, wal_stride: 0, mx_frame: 0,
+    }
+    nix_init(mut db, shm_path)?
+    let payload = std.bytes.Bytes.new()
+    let schema = nix_read_schema(db, mut payload) catch { e => {
+        if e.message == "Failed to read Nix profile references: database disk image is malformed" {
+            fail nix_prepare_err(NIX_QUERY_PATH, "database disk image is malformed")
+        }
+        fail e
+    } }
+    let fd = std.os.open(NIX_DB_PATH, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch {
+        std.os.Errno { .. } => return nix_count(db, schema, -1, mut pending, mut payload)?
+    }
+    defer std.os.close_quiet(move fd)
+    nix_count(db, schema, fd.borrow().raw_fd(), mut pending, mut payload)?
+}
+
+/// The distinct packages reachable from `pending`. `raw` is the open database, or -1.
+priv fn nix_count(db: NixDb, schema: NixSchema, raw: i32, mut pending: Vec<str>, mut payload: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { drac.Error } {
+    let visited: Set<str> = Set.new()
+    let packages: Set<str> = Set.new()
+    let ref_ids: Vec<i64> = []
+    let leaves = LeafReader { raw, depth: 0, page: 0, bytes: Vec.filled(db.page_size, 0) }
+    while pending.len() > 0 {
+        let environment = pending.pop() ?? ""
+        if environment.len() == 0 { break }
+        if visited.contains(environment) { continue }
+        let id_opt: Option<i64> = nix_find_path_id(db, schema.path_index, environment, mut payload) catch { e => { let _ = e; Option.None } }
+        visited.insert(environment)
+        let id = match id_opt {
+            .Some(v) => v
+            .None => continue
+        }
+        ref_ids.clear()
+        let budget = db.page_count + 1
+        nix_collect_refs(db, schema.refs_index, id, 0, mut budget, mut ref_ids, mut payload)?
+        for ref_id in ref_ids {
+            let path_opt = nix_find_path_by_id(db, schema.valid_paths, ref_id, mut leaves, mut payload)?
+            let .Some((a, b)) = path_opt else { continue }
+            let pl = payload.view_of()
+            let path_bytes = pl[a..b]
+            nix_take_path(path_bytes, mut pending, mut packages)?
+        }
+    }
+    packages.len()
+}

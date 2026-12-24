@@ -1,0 +1,6 @@
+{
+  "name": "yaml_format",
+  "description": "Cross-platform output formatter for YAML output",
+  "type": "output_format",
+  "platforms": ["all"]
+}

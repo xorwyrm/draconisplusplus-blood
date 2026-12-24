@@ -1,0 +1,64 @@
+/// Port of core/tests/test_localization.cpp: translation lookup and fallback.
+namespace drac.locale_tests
+
+test "translation manager singleton defaults to English" {
+    provide { std.sys.Env.Empty } {
+        let trans_mgr = drac.locale.Locale.pick(.None)
+        assert trans_mgr.code == "en" || trans_mgr.code.is_empty()
+    }
+}
+
+test "Get key fallback returns the key itself" {
+    provide { std.sys.Env.Empty } {
+        let trans_mgr = drac.locale.Locale.pick(.None)
+        let val = trans_mgr.text("NON_EXISTENT_KEY_XYZ_123")
+        assert val == "NON_EXISTENT_KEY_XYZ_123"
+    }
+}
+
+test "Localization helpers return an unknown key" {
+    provide { std.sys.Env.Empty } {
+        let trans_mgr = drac.locale.Locale.pick(.None)
+        let val = trans_mgr.text("NON_EXISTENT_KEY_HELPER")
+        assert val == "NON_EXISTENT_KEY_HELPER"
+    }
+}
+
+test "Formatting placeholders survive translation" {
+    provide { std.sys.Env.Empty } {
+        let trans_mgr = drac.locale.Locale.pick(.None)
+        let val = trans_mgr.text("hello")
+        assert val == "Hello {0}!"
+    }
+}
+
+test "requested language wins and unsupported requests fall back" {
+    provide { std.sys.Env.Empty } {
+        let es = drac.locale.Locale.pick(.Some("es"))
+        assert es.code == "es"
+        assert es.text("hello") == "¡Hola {0}!"
+        assert es.text("uptime") == "Tiempo de actividad"
+        assert es.text("unknown") == "Desconocido"
+
+        let fr = drac.locale.Locale.pick(.Some("fr"))
+        assert fr.text("weather") == "Météo"
+        assert fr.text("host") == "Hôte"
+        assert fr.text("playing") == "Lecture "
+
+        let de = drac.locale.Locale.pick(.Some("de"))
+        assert de.text("disk") == "Festplatte"
+        assert de.text("uptime") == "Betriebszeit"
+        assert de.text("unknown") == "Unbekannt"
+
+        let fallback = drac.locale.Locale.pick(.Some("zz"))
+        assert fallback.code == "en"
+    }
+}
+
+test "Formatting helpers fill placeholders" {
+    provide { std.sys.Env.Empty } {
+        let trans_mgr = drac.locale.Locale.pick(.None)
+        let val = trans_mgr.format("KEY_{}", ["123"])?
+        assert val == "KEY_123"
+    }
+}

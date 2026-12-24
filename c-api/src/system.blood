@@ -1,0 +1,618 @@
+/// The system readouts and memory-free functions of `draconis_c.h`.
+namespace draconis_c
+
+/// The output pointer, or `None` when the manager or output argument is missing.
+priv fn out_ptr<T>(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<T>>,
+) -> std.Option<std.ffi.MutPtr<T>> {
+    if mgr is .None {
+        return .None
+    }
+    out
+}
+
+/// Runs a readout with the manager's cache, holding the C API lock while the cache is taken.
+priv fn with_cache<T>(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    run: (mut drac.cache.Cache) -> Result<T, drac.Error>,
+) -> Result<T, drac.Error> needs { Shim, drac.Rt, std.Unsafe } {
+    let .Some(c) = mgr else {
+        return .Err(drac.Error.new(.InvalidArgument, "Invalid cache manager"))
+    }
+    let cache_handle = Shim.ptr_value(c)
+    if cache_handle == 0 {
+        return .Err(drac.Error.new(.InvalidArgument, "Invalid cache manager"))
+    }
+    Shim.lock()
+    defer Shim.unlock()
+    let .Some(state) = std.hot.try_box_take<CacheState>(cache_handle) else {
+        return .Err(drac.Error.new(.InvalidArgument, "Invalid cache manager"))
+    }
+    let result = run(mut state.cache)
+    let _ = std.hot.try_box_put<CacheState>(cache_handle, move state)
+    result
+}
+
+priv fn dup_opt(s: std.Option<str>) -> (u64, bool) needs { Shim } {
+    if s is .Some(v) {
+        let addr = Shim.dup(v)
+        (addr, addr != 0)
+    } else {
+        (0, true)
+    }
+}
+
+priv fn free_optional(addr: u64) needs { Shim } {
+    if addr != 0 {
+        Shim.free(addr)
+    }
+}
+
+priv fn write_string(
+    outp: std.ffi.MutPtr<std.ffi.MutPtr<u8>>,
+    result: Result<str, drac.Error>,
+) -> i32 needs { Shim, std.Unsafe } {
+    match result {
+        .Ok(text) => {
+            let addr = Shim.dup(text)
+            if addr == 0 {
+                return DRAC_ERROR_OUT_OF_MEMORY
+            }
+            outp.write(mut_ptr<u8>(addr))
+            DRAC_SUCCESS
+        },
+        .Err(err) => error_code(err),
+    }
+}
+
+priv fn write_os_info(
+    outp: std.ffi.MutPtr<DracOSInfo>,
+    result: Result<drac.OsInfo, drac.Error>,
+) -> i32 needs { Shim, std.Unsafe } {
+    match result {
+        .Ok(info) => {
+            let name_addr = Shim.dup(info.name)
+            let version_addr = Shim.dup(info.version)
+            let id_addr = Shim.dup(info.id)
+            if name_addr == 0 || version_addr == 0 || id_addr == 0 {
+                Shim.free(name_addr)
+                Shim.free(version_addr)
+                Shim.free(id_addr)
+                return DRAC_ERROR_OUT_OF_MEMORY
+            }
+            outp.write(DracOSInfo {
+                name: mut_ptr<u8>(name_addr),
+                version: mut_ptr<u8>(version_addr),
+                id: mut_ptr<u8>(id_addr),
+            })
+            DRAC_SUCCESS
+        },
+        .Err(err) => error_code(err),
+    }
+}
+
+priv fn to_c_disk(disk: drac.DiskInfo) -> std.Option<DracDiskInfo> needs { Shim, std.Unsafe } {
+    let name_addr = Shim.dup(disk.name)
+    let mount_addr = Shim.dup(disk.mount_point)
+    let fs_addr = Shim.dup(disk.filesystem)
+    let type_addr = Shim.dup(disk.drive_type)
+    if name_addr == 0 || mount_addr == 0 || fs_addr == 0 || type_addr == 0 {
+        Shim.free(name_addr)
+        Shim.free(mount_addr)
+        Shim.free(fs_addr)
+        Shim.free(type_addr)
+        return .None
+    }
+    .Some(DracDiskInfo {
+        name: mut_ptr<u8>(name_addr),
+        mount_point: mut_ptr<u8>(mount_addr),
+        filesystem: mut_ptr<u8>(fs_addr),
+        drive_type: mut_ptr<u8>(type_addr),
+        total_bytes: disk.total,
+        used_bytes: disk.used,
+        is_system_drive: disk.is_system,
+    })
+}
+
+priv fn to_c_interface(iface: drac.NetInterface) -> std.Option<DracNetworkInterface> needs { Shim, std.Unsafe } {
+    let name_addr = Shim.dup(iface.name)
+    let (ipv4_addr, ok4) = dup_opt(iface.ipv4)
+    let (ipv6_addr, ok6) = dup_opt(iface.ipv6)
+    let (mac_addr, okmac) = dup_opt(iface.mac)
+    if name_addr == 0 || !ok4 || !ok6 || !okmac {
+        Shim.free(name_addr)
+        free_optional(ipv4_addr)
+        free_optional(ipv6_addr)
+        free_optional(mac_addr)
+        return .None
+    }
+    .Some(DracNetworkInterface {
+        name: mut_ptr<u8>(name_addr),
+        ipv4_address: mut_ptr<u8>(ipv4_addr),
+        ipv6_address: mut_ptr<u8>(ipv6_addr),
+        mac_address: mut_ptr<u8>(mac_addr),
+        is_up: iface.is_up,
+        is_loopback: iface.is_loopback,
+    })
+}
+
+priv fn to_c_display(output: drac.DisplayInfo) -> DracDisplayInfo {
+    DracDisplayInfo {
+        id: output.id,
+        width: output.width,
+        height: output.height,
+        refresh_rate: output.refresh_hz,
+        is_primary: output.is_primary,
+    }
+}
+
+@export("DracFreeString")
+pub fn drac_free_string(str: std.Option<std.ffi.Ptr<u8>>) {
+    provide { Shim } {
+        if str is .Some(p) {
+            Shim.free(p.raw())
+        }
+    }
+}
+
+@export("DracFreeOSInfo")
+pub fn drac_free_os_info(info: std.Option<std.ffi.MutPtr<DracOSInfo>>) {
+    provide { Shim } {
+        if info is .Some(p) {
+            Shim.free_os_info(p.raw())
+        }
+    }
+}
+
+@export("DracFreeDiskInfo")
+pub fn drac_free_disk_info(info: std.Option<std.ffi.MutPtr<DracDiskInfo>>) {
+    provide { Shim } {
+        if info is .Some(p) {
+            Shim.free_disk_info(p.raw())
+        }
+    }
+}
+
+@export("DracFreeDiskInfoList")
+pub fn drac_free_disk_info_list(list: std.Option<std.ffi.MutPtr<DracDiskInfoList>>) {
+    provide { Shim } {
+        if list is .Some(p) {
+            Shim.free_disk_info_list(p.raw())
+        }
+    }
+}
+
+@export("DracFreeDisplayInfoList")
+pub fn drac_free_display_info_list(list: std.Option<std.ffi.MutPtr<DracDisplayInfoList>>) {
+    provide { Shim } {
+        if list is .Some(p) {
+            Shim.free_display_info_list(p.raw())
+        }
+    }
+}
+
+@export("DracFreeNetworkInterface")
+pub fn drac_free_network_interface(iface: std.Option<std.ffi.MutPtr<DracNetworkInterface>>) {
+    provide { Shim } {
+        if iface is .Some(p) {
+            Shim.free_network_interface(p.raw())
+        }
+    }
+}
+
+@export("DracFreeNetworkInterfaceList")
+pub fn drac_free_network_interface_list(list: std.Option<std.ffi.MutPtr<DracNetworkInterfaceList>>) {
+    provide { Shim } {
+        if list is .Some(p) {
+            Shim.free_network_interface_list(p.raw())
+        }
+    }
+}
+
+@export("DracGetUptime")
+pub fn drac_get_uptime() -> u64 {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        match try { drac.system.get_uptime()? } {
+            .Ok(secs) => secs,
+            .Err(_) => 0,
+        }
+    }
+}
+
+@export("DracGetMemInfo")
+pub fn drac_get_mem_info(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracResourceUsage>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        match with_cache(mgr, { mut cache => try { drac.system.get_mem_info(mut cache)? } }) {
+            .Ok(usage) => {
+                outp.write(DracResourceUsage { used_bytes: usage.used, total_bytes: usage.total })
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetCpuCores")
+pub fn drac_get_cpu_cores(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracCPUCores>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        match with_cache(mgr, { mut cache => try { drac.system.get_cpu_cores(mut cache)? } }) {
+            .Ok(cores) => {
+                outp.write(DracCPUCores { physical: cores.physical, logical: cores.logical })
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetOperatingSystem")
+pub fn drac_get_operating_system(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracOSInfo>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(DracOSInfo {
+            name: std.ffi.MutPtr.null<u8>(),
+            version: std.ffi.MutPtr.null<u8>(),
+            id: std.ffi.MutPtr.null<u8>(),
+        })
+        write_os_info(outp, with_cache(mgr, { mut cache => try { drac.system.get_operating_system(mut cache)? } }))
+    }
+}
+
+@export("DracGetDesktopEnvironment")
+pub fn drac_get_desktop_environment(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(std.ffi.MutPtr.null<u8>())
+        write_string(outp, with_cache(mgr, { mut cache => try { drac.system.get_desktop_environment(mut cache)? } }))
+    }
+}
+
+@export("DracGetWindowManager")
+pub fn drac_get_window_manager(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(std.ffi.MutPtr.null<u8>())
+        write_string(outp, with_cache(mgr, { mut cache => try { drac.system.get_window_manager(mut cache)? } }))
+    }
+}
+
+@export("DracGetShell")
+pub fn drac_get_shell(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(std.ffi.MutPtr.null<u8>())
+        write_string(outp, with_cache(mgr, { mut cache => try { drac.system.get_shell(mut cache)? } }))
+    }
+}
+
+@export("DracGetHost")
+pub fn drac_get_host(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(std.ffi.MutPtr.null<u8>())
+        write_string(outp, with_cache(mgr, { mut cache => try { drac.system.get_host(mut cache)? } }))
+    }
+}
+
+@export("DracGetCPUModel")
+pub fn drac_get_cpu_model(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(std.ffi.MutPtr.null<u8>())
+        write_string(outp, with_cache(mgr, { mut cache => try { drac.system.get_cpu_model(mut cache)? } }))
+    }
+}
+
+@export("DracGetGPUModel")
+pub fn drac_get_gpu_model(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(std.ffi.MutPtr.null<u8>())
+        write_string(outp, with_cache(mgr, { mut cache => try { drac.system.get_gpu_model(mut cache)? } }))
+    }
+}
+
+@export("DracGetKernelVersion")
+pub fn drac_get_kernel_version(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(std.ffi.MutPtr.null<u8>())
+        write_string(outp, with_cache(mgr, { mut cache => try { drac.system.get_kernel_version(mut cache)? } }))
+    }
+}
+
+@export("DracGetDiskUsage")
+pub fn drac_get_disk_usage(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracResourceUsage>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        match with_cache(mgr, { mut cache => try { drac.system.get_disk_usage(mut cache)? } }) {
+            .Ok(usage) => {
+                outp.write(DracResourceUsage { used_bytes: usage.used, total_bytes: usage.total })
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetDisks")
+pub fn drac_get_disks(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracDiskInfoList>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(DracDiskInfoList { items: std.ffi.MutPtr.null<DracDiskInfo>(), count: 0 })
+        match with_cache(mgr, { mut cache => try { drac.system.get_disks(mut cache)? } }) {
+            .Ok(disks) => {
+                let count = disks.len()
+                if count == 0 {
+                    return DRAC_SUCCESS
+                }
+                let addr = Shim.alloc(count * std.mem.size_of<DracDiskInfo>())
+                if addr == 0 {
+                    return DRAC_ERROR_OUT_OF_MEMORY
+                }
+                let items = mut_ptr<DracDiskInfo>(addr)
+                let index: u64 = 0
+                for disk in disks {
+                    let .Some(converted) = to_c_disk(disk) else {
+                        Shim.free_disk_items(addr, index)
+                        return DRAC_ERROR_OUT_OF_MEMORY
+                    }
+                    items.write_at(index, converted)
+                    index += 1
+                }
+                outp.write(DracDiskInfoList { items, count })
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetSystemDisk")
+pub fn drac_get_system_disk(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracDiskInfo>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(DracDiskInfo {
+            name: std.ffi.MutPtr.null<u8>(),
+            mount_point: std.ffi.MutPtr.null<u8>(),
+            filesystem: std.ffi.MutPtr.null<u8>(),
+            drive_type: std.ffi.MutPtr.null<u8>(),
+            total_bytes: 0,
+            used_bytes: 0,
+            is_system_drive: false,
+        })
+        match with_cache(mgr, { mut cache => try { drac.system.get_system_disk(mut cache)? } }) {
+            .Ok(disk) => match to_c_disk(disk) {
+                .Some(converted) => {
+                    outp.write(converted)
+                    DRAC_SUCCESS
+                },
+                .None => DRAC_ERROR_OUT_OF_MEMORY,
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetOutputs")
+pub fn drac_get_outputs(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracDisplayInfoList>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(DracDisplayInfoList { items: std.ffi.MutPtr.null<DracDisplayInfo>(), count: 0 })
+        match with_cache(mgr, { mut cache => try { drac.system.get_outputs(mut cache)? } }) {
+            .Ok(outputs) => {
+                let count = outputs.len()
+                if count == 0 {
+                    return DRAC_SUCCESS
+                }
+                let addr = Shim.alloc(count * std.mem.size_of<DracDisplayInfo>())
+                if addr == 0 {
+                    return DRAC_ERROR_OUT_OF_MEMORY
+                }
+                let items = mut_ptr<DracDisplayInfo>(addr)
+                let index: u64 = 0
+                for output in outputs {
+                    items.write_at(index, to_c_display(output))
+                    index += 1
+                }
+                outp.write(DracDisplayInfoList { items, count })
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetPrimaryOutput")
+pub fn drac_get_primary_output(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracDisplayInfo>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        match with_cache(mgr, { mut cache => try { drac.system.get_primary_output(mut cache)? } }) {
+            .Ok(output) => {
+                outp.write(to_c_display(output))
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetNetworkInterfaces")
+pub fn drac_get_network_interfaces(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracNetworkInterfaceList>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(DracNetworkInterfaceList { items: std.ffi.MutPtr.null<DracNetworkInterface>(), count: 0 })
+        match with_cache(mgr, { mut cache => try { drac.system.get_network_interfaces(mut cache)? } }) {
+            .Ok(ifaces) => {
+                let count = ifaces.len()
+                if count == 0 {
+                    return DRAC_SUCCESS
+                }
+                let addr = Shim.alloc(count * std.mem.size_of<DracNetworkInterface>())
+                if addr == 0 {
+                    return DRAC_ERROR_OUT_OF_MEMORY
+                }
+                let items = mut_ptr<DracNetworkInterface>(addr)
+                let index: u64 = 0
+                for iface in ifaces {
+                    let .Some(converted) = to_c_interface(iface) else {
+                        Shim.free_network_items(addr, index)
+                        return DRAC_ERROR_OUT_OF_MEMORY
+                    }
+                    items.write_at(index, converted)
+                    index += 1
+                }
+                outp.write(DracNetworkInterfaceList { items, count })
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetPrimaryNetworkInterface")
+pub fn drac_get_primary_network_interface(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracNetworkInterface>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        outp.write(DracNetworkInterface {
+            name: std.ffi.MutPtr.null<u8>(),
+            ipv4_address: std.ffi.MutPtr.null<u8>(),
+            ipv6_address: std.ffi.MutPtr.null<u8>(),
+            mac_address: std.ffi.MutPtr.null<u8>(),
+            is_up: false,
+            is_loopback: false,
+        })
+        match with_cache(mgr, { mut cache => try { drac.system.get_primary_network_interface(mut cache)? } }) {
+            .Ok(iface) => match to_c_interface(iface) {
+                .Some(converted) => {
+                    outp.write(converted)
+                    DRAC_SUCCESS
+                },
+                .None => DRAC_ERROR_OUT_OF_MEMORY,
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracGetBatteryInfo")
+pub fn drac_get_battery_info(
+    mgr: std.Option<std.ffi.MutPtr<()>>,
+    out: std.Option<std.ffi.MutPtr<DracBattery>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(outp) = out_ptr(mgr, out) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        match with_cache(mgr, { mut cache => try { drac.system.get_battery_info(mut cache)? } }) {
+            .Ok(battery) => {
+                let status = match battery.status {
+                    .Unknown => DRAC_BATTERY_UNKNOWN,
+                    .Charging => DRAC_BATTERY_CHARGING,
+                    .Discharging => DRAC_BATTERY_DISCHARGING,
+                    .Full => DRAC_BATTERY_FULL,
+                    .NotPresent => DRAC_BATTERY_NOT_PRESENT,
+                }
+                let percentage: u8 = match battery.percentage {
+                    .Some(value) => value,
+                    .None => 255,
+                }
+                let remaining: i64 = match battery.seconds_remaining {
+                    .Some(value) => value.to_i64(),
+                    .None => -1,
+                }
+                outp.write(DracBattery { status, percentage, time_remaining_secs: remaining })
+                DRAC_SUCCESS
+            },
+            .Err(err) => error_code(err),
+        }
+    }
+}

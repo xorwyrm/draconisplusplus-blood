@@ -1,0 +1,390 @@
+/// Network interfaces and their addresses.
+namespace drac.probe.net
+
+priv fn hex_char(n: u64) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn own_range(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+priv fn next_field(s: str, from: u64, end: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < end {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' { i += 1 } else { break }
+    }
+    if i >= end { return .None }
+    let start = i
+    while i < end {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' { break }
+        i += 1
+    }
+    .Some((start, i))
+}
+
+priv fn push_word(mut out: std.bytes.Bytes, w: u64) {
+    if w == 0 {
+        out.push_byte('0')
+        return
+    }
+    let started = false
+    let shift: i64 = 12
+    while shift >= 0 {
+        let nib = (w >> shift.to_u64()) & 0xF
+        if nib != 0 || started {
+            started = true
+            out.push_byte(hex_char(nib))
+        }
+        shift -= 4
+    }
+}
+
+priv fn push_ipv4(mut out: std.bytes.Bytes, a: u64, b: u64, c: u64, d: u64) {
+    out.push_u64(a)
+    out.push_byte('.')
+    out.push_u64(b)
+    out.push_byte('.')
+    out.push_u64(c)
+    out.push_byte('.')
+    out.push_u64(d)
+}
+
+/// RFC 5952 text as `getnameinfo(NI_NUMERICHOST)` prints it, with `%ifname` for a scoped address.
+priv fn format_ipv6(data: [u8], at: u64, ifname: str, scoped: bool) -> Option<str> {
+    if at + 16 > data.len() { return .None }
+    let words: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < 8 {
+        words[i] = (data[at + i * 2].to_u64() << 8) | data[at + i * 2 + 1].to_u64()
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let mapped = words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0 && words[4] == 0 && words[5] == 0xffff
+    let compat = words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0 && words[4] == 0 && words[5] == 0 && words[6] != 0
+    if mapped || compat {
+        if mapped { out.push_str("::ffff:") } else { out.push_str("::") }
+        push_ipv4(mut out, (words[6] >> 8) & 0xFF, words[6] & 0xFF, (words[7] >> 8) & 0xFF, words[7] & 0xFF)
+    } else {
+        let best_base: i64 = -1
+        let best_len: u64 = 0
+        let k: u64 = 0
+        while k < 8 {
+            if words[k] == 0 {
+                let start = k
+                while k < 8 && words[k] == 0 { k += 1 }
+                let len = k - start
+                if len > 1 && (best_base < 0 || len > best_len) {
+                    best_base = start.to_i64()
+                    best_len = len
+                }
+            } else {
+                k += 1
+            }
+        }
+        let j: u64 = 0
+        while j < 8 {
+            if best_base >= 0 {
+                let bb = best_base.to_u64()
+                if j >= bb && j < bb + best_len {
+                    if j == bb { out.push_byte(':') }
+                    j += 1
+                    continue
+                }
+            }
+            if j != 0 { out.push_byte(':') }
+            push_word(mut out, words[j])
+            j += 1
+        }
+        if best_base >= 0 {
+            if best_base.to_u64() + best_len == 8 { out.push_byte(':') }
+        }
+    }
+    if scoped {
+        out.push_byte('%')
+        out.push_str(ifname)
+    }
+    .Some(out.into_str_lossy())
+}
+
+// ---------- getifaddrs equivalent (netlink RTM_GETLINK + RTM_GETADDR) ----------
+
+priv struct Iface {
+    index: u32
+    name: str
+    is_up: bool
+    is_loopback: bool
+    mac: Option<str>
+    has_packet: bool
+    ipv4: Option<str>
+    ipv6: Option<str>
+}
+
+priv fn rd_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn rd_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn getifaddrs_failure(e: std.os.Errno) -> drac.Error {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_str("getifaddrs failed: ")
+    out.push_str(std.os.Errno.message(e))
+    drac.Error.new(.InternalError, out.into_str_lossy())
+}
+
+priv fn nl_attr(data: [u8], start: u64, end: u64, want: u16) -> Option<(u64, u64)> {
+    let p = start
+    while p + 4 <= end {
+        let alen = rd_u16(data, p).to_u64()
+        if alen < 4 || p + alen > end { return .None }
+        if rd_u16(data, p + 2) == want { return .Some((p + 4, p + alen)) }
+        p += ((alen + 3) / 4) * 4
+    }
+    .None
+}
+
+priv fn format_mac(data: [u8], at: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(17)
+    let i: u64 = 0
+    while i < 6 {
+        if i > 0 { out.push_byte(':') }
+        let v = data[at + i].to_u64()
+        out.push_byte(hex_char(v >> 4))
+        out.push_byte(hex_char(v & 0xF))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn iface_pos(ifaces: Vec<Iface>, index: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < ifaces.len() {
+        if ifaces[i].index == index { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_link(data: [u8], off: u64, end: u64, mut ifaces: Vec<Iface>) {
+    if off + 32 > end { return }
+    let index = rd_u32(data, off + 20)
+    let flags = rd_u32(data, off + 24)
+    let .Some(nr) = nl_attr(data, off + 32, end, 3) else { return }
+    let nend = nr.0
+    while nend < nr.1 && data[nend] != 0 { nend += 1 }
+    let name = std.text.from_utf8_slice(data[nr.0..nend]) catch { std.Malformed { .. } => return }
+    let mac: Option<str> = .None
+    let has_packet = false
+    if nl_attr(data, off + 32, end, 1) is .Some(ar) {
+        if ar.1 > ar.0 {
+            has_packet = true
+            if ar.1 - ar.0 == 6 { mac = .Some(format_mac(data, ar.0)) }
+        }
+    }
+    if iface_pos(ifaces, index) is .Some(pos) {
+        ifaces[pos].name = name
+        ifaces[pos].is_up = (flags & 1) != 0
+        ifaces[pos].is_loopback = (flags & 8) != 0
+        ifaces[pos].mac = mac
+        ifaces[pos].has_packet = has_packet
+        return
+    }
+    ifaces.push(Iface {
+        index: index,
+        name: name,
+        is_up: (flags & 1) != 0,
+        is_loopback: (flags & 8) != 0,
+        mac: mac,
+        has_packet: has_packet,
+        ipv4: .None,
+        ipv6: .None,
+    })
+}
+
+priv fn set_ipv4(data: [u8], a: (u64, u64), pos: u64, mut ifaces: Vec<Iface>) {
+    if a.1 - a.0 >= 4 {
+        let out = std.bytes.Bytes.with_capacity(15)
+        push_ipv4(mut out, data[a.0].to_u64(), data[a.0 + 1].to_u64(), data[a.0 + 2].to_u64(), data[a.0 + 3].to_u64())
+        ifaces[pos].ipv4 = .Some(out.into_str_lossy())
+    }
+}
+
+priv fn parse_addr(data: [u8], off: u64, end: u64, mut ifaces: Vec<Iface>) {
+    if off + 24 > end { return }
+    let family = data[off + 16]
+    if family != 2 && family != 10 { return }
+    let index = rd_u32(data, off + 20)
+    let .Some(pos) = iface_pos(ifaces, index) else { return }
+    if family == 2 {
+        if nl_attr(data, off + 24, end, 2) is .Some(a) {
+            set_ipv4(data, a, pos, mut ifaces)
+        } else if nl_attr(data, off + 24, end, 1) is .Some(a) {
+            set_ipv4(data, a, pos, mut ifaces)
+        }
+    } else {
+        let ar = nl_attr(data, off + 24, end, 1)
+        if ar is .Some(a) {
+            if a.1 - a.0 >= 16 {
+                let link_local = data[a.0] == 0xfe && (data[a.0 + 1] & 0xc0) == 0x80
+                if format_ipv6(data, a.0, ifaces[pos].name, link_local) is .Some(s) {
+                    ifaces[pos].ipv6 = .Some(s)
+                }
+            }
+        }
+    }
+}
+
+priv fn nl_send(fd: std.os.Fd, ty: u16, links: bool) needs { std.os.Libc } fails { drac.Error } {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_u32_le(if links { 32 } else { 24 })
+    b.push_u16_le(ty)
+    b.push_u16_le(0x301)
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    if links {
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+    }
+    let _ = std.os.send(fd, b.view_of()) catch { e => fail getifaddrs_failure(e) }
+}
+
+priv fn nl_collect(fd: std.os.Fd, ty: u16, links: bool, mut ifaces: Vec<Iface>, mut buf: [u8]) needs { std.os.Libc } fails { drac.Error } {
+    nl_send(fd, ty, links)?
+    while true {
+        let n = std.os.recv(fd, mut buf) catch { e => fail getifaddrs_failure(e) }
+        if n == 0 { break }
+        let off: u64 = 0
+        let done = false
+        while off + 16 <= n {
+            let mlen = rd_u32(buf, off).to_u64()
+            let mtype = rd_u16(buf, off + 4)
+            if mlen < 16 || off + mlen > n { break }
+            if mtype == 3 {
+                done = true
+                break
+            }
+            if mtype == 2 {
+                if mlen >= 20 {
+                    let code = std.bytes.load_i32_le(buf, off + 16)
+                    if code != 0 {
+                        fail getifaddrs_failure(std.os.Errno { code: 0 - code })
+                    }
+                }
+            } else if links {
+                if mtype == 16 { parse_link(buf[0..n], off, off + mlen, mut ifaces) }
+            } else {
+                if mtype == 20 { parse_addr(buf[0..n], off, off + mlen, mut ifaces) }
+            }
+            off += ((mlen + 3) / 4) * 4
+        }
+        if done { break }
+    }
+}
+
+/// Every interface that has an address of any family, sorted by name.
+pub fn interfaces() -> Vec<drac.NetInterface> needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.interfaces()? }
+    let raw = std.os.Libc.socket(16, 3, 0) catch { e => fail getifaddrs_failure(e) }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    let ifaces = Vec.new<Iface>()
+    let buf: [u8; 65536] = [0; 65536]
+    nl_collect(fd, 18, true, mut ifaces, mut buf)?
+    nl_collect(fd, 22, false, mut ifaces, mut buf)?
+    let out = Vec.new<drac.NetInterface>()
+    for i in move ifaces {
+        if !(i.has_packet || i.ipv4.is_some() || i.ipv6.is_some()) { continue }
+        out.push(drac.NetInterface {
+            name: i.name,
+            ipv4: i.ipv4,
+            ipv6: i.ipv6,
+            mac: i.mac,
+            is_up: i.is_up,
+            is_loopback: i.is_loopback,
+        })
+    }
+    if out.len() == 0 {
+        fail drac.Error.new(.NotFound, "No network interfaces found")
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+priv fn parse_route_default(s: str, start: u64, end: u64) -> Option<str> {
+    let p = start
+    let f0: (u64, u64) = (0, 0)
+    let f1: (u64, u64) = (0, 0)
+    let count: u64 = 0
+    while count < 11 {
+        let .Some(f) = next_field(s, p, end) else { return .None }
+        if count == 0 {
+            f0 = f
+        } else if count == 1 {
+            f1 = f
+        }
+        p = f.1
+        count += 1
+    }
+    if s[f1.0..f1.1] == "00000000" {
+        .Some(own_range(s, f0.0, f0.1))
+    } else {
+        .None
+    }
+}
+
+/// The interface the default route uses.
+pub fn primary() -> drac.NetInterface needs { std.sys.Fs, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.primary_interface()? }
+    let ifaces = interfaces()?
+    let primary_name: str = ""
+    let route = read_text_opt("/proc/net/route") ?? ""
+    let rn = route.len()
+    if rn > 0 {
+        let nl0 = std.text.find_byte_in(route, 0, rn, '\n')
+        if nl0 < rn {
+            let pos = nl0 + 1
+            while pos < rn {
+                let lend = std.text.find_byte_in(route, pos, rn, '\n')
+                if parse_route_default(route, pos, lend) is .Some(iface) {
+                    primary_name = iface
+                    break
+                }
+                if lend >= rn { break }
+                pos = lend + 1
+            }
+        }
+    }
+    if primary_name.len() == 0 {
+        for i in 0..ifaces.len() {
+            if ifaces[i].is_up && !ifaces[i].is_loopback {
+                primary_name = ifaces[i].name.clone()
+                break
+            }
+        }
+    }
+    if primary_name.len() == 0 {
+        fail drac.Error.new(.NotFound, "Could not determine primary interface name")
+    }
+    for i in 0..ifaces.len() {
+        if ifaces[i].name == primary_name {
+            return ifaces[i].clone()
+        }
+    }
+    fail drac.Error.new(.NotFound, "Found primary interface name, but could not find its details")
+}

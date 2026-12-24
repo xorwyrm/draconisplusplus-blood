@@ -1,0 +1,51 @@
+/// Port of core/tests/test_error.cpp: error construction, propagation and failure.
+namespace drac.error_tests
+
+priv fn fail_helper() -> i32 fails { drac.Error } {
+    fail drac.Error.new(.InvalidArgument, "fail")
+}
+
+priv fn succeed_helper() -> i32 fails { drac.Error } {
+    42
+}
+
+priv fn try_test_helper_fail() -> i32 fails { drac.Error } {
+    let val = fail_helper()?
+    val + 1
+}
+
+priv fn try_test_helper_success() -> i32 fails { drac.Error } {
+    let val = succeed_helper()?
+    val + 1
+}
+
+priv fn err_helper() -> () fails { drac.Error } {
+    fail drac.Error.new(.InternalError, "internal error")
+}
+
+test "error carries its code and message" {
+    let err = drac.Error.new(.NotFound, "Item not found")
+    assert err.code is .NotFound
+    assert err.message == "Item not found"
+}
+
+test "propagation success" {
+    assert try_test_helper_success()? == 43
+}
+
+test "propagation failure" {
+    match (try try_test_helper_fail()) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.code is .InvalidArgument
+            assert e.message == "fail"
+        },
+    }
+}
+
+test "fail creates an error" {
+    match (try err_helper()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code is .InternalError,
+    }
+}

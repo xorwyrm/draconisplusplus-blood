@@ -1,0 +1,133 @@
+/// Shell completion scripts.
+namespace draconis.completions
+
+/// The script for `bash`, `zsh`, `fish` or `powershell`.
+pub fn script(shell: str) -> str fails { drac.Error } {
+    if shell == "bash" { return r#"
+_draconis++_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local opts="-V --verbose -d --doctor -l --log-level --clear-cache --lang --ignore-cache --no-ascii --width --format --compact --logo-path --logo-protocol --logo-width --logo-height --version --help --benchmark --show-config-path --generate-completions --list-plugins --plugin-info"
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "$opts" -- "$cur"))
+    fi
+
+    case "${COMP_WORDS[COMP_CWORD-1]}" in
+        --log-level|-l)
+            COMPREPLY=($(compgen -W "trace debug info warn error" -- "$cur"))
+            ;;
+        --logo-protocol)
+            COMPREPLY=($(compgen -W "kitty kitty-direct iterm2" -- "$cur"))
+            ;;
+        --generate-completions)
+            COMPREPLY=($(compgen -W "bash zsh fish powershell" -- "$cur"))
+            ;;
+        --lang)
+            COMPREPLY=($(compgen -W "en es fr de" -- "$cur"))
+            ;;
+    esac
+}
+complete -F _draconis++_completions draconis++
+"# }
+    if shell == "zsh" { return r#"#compdef draconis++
+
+_draconis++() {
+    local -a opts
+    opts=(
+        '-V[Enable verbose logging]'
+        '--verbose[Enable verbose logging]'
+        '-d[Reports any failed readouts]'
+        '--doctor[Reports any failed readouts]'
+        '-l[Set minimum log level]:level:(trace debug info warn error)'
+        '--log-level[Set minimum log level]:level:(trace debug info warn error)'
+        '--clear-cache[Clears the cache]'
+        '--lang[Set language]:language:(en es fr de)'
+        '--ignore-cache[Ignore cache for this run]'
+        '--no-ascii[Disable ASCII art]'
+        '--width[Lay out for this terminal width (0 disables adaptation)]:columns:'
+        '--format[Output format]:format:(json json-pretty yaml markdown)'
+        '--compact[Single-line output with template]:template:'
+        '--logo-path[Path to logo image]:file:_files'
+        '--logo-protocol[Logo protocol]:protocol:(kitty kitty-direct iterm2)'
+        '--logo-width[Logo width in pixels]:pixels:'
+        '--logo-height[Logo height in pixels]:pixels:'
+        '--version[Show version info]'
+        '--help[Show help message]'
+        '--benchmark[Show timing for each data source]'
+        '--show-config-path[Display config file location]'
+        '--generate-completions[Generate shell completions]:shell:(bash zsh fish powershell)'
+        '--list-plugins[List all available plugins]'
+        '--plugin-info[Show detailed plugin information]:plugin:(json_format markdown_format now_playing vpn_info weather yaml_format)'
+    )
+    _arguments $opts
+}
+
+if [[ "$funcstack[1]" == _draconis++ ]]; then
+    _draconis++ "$@"
+else
+    compdef _draconis++ draconis++
+fi
+"# }
+    if shell == "fish" { return r#"
+# Fish completions for draconis++
+complete -c draconis++ -s V -l verbose -d 'Enable verbose logging'
+complete -c draconis++ -s d -l doctor -d 'Reports any failed readouts'
+complete -c draconis++ -s l -l log-level -x -a 'trace debug info warn error' -d 'Set minimum log level'
+complete -c draconis++ -l clear-cache -d 'Clears the cache'
+complete -c draconis++ -l lang -x -a 'en es fr de' -d 'Set language'
+complete -c draconis++ -l ignore-cache -d 'Ignore cache for this run'
+complete -c draconis++ -l no-ascii -d 'Disable ASCII art'
+complete -c draconis++ -l width -x -d 'Lay out for this terminal width (0 disables adaptation)'
+complete -c draconis++ -l format -x -a 'json json-pretty yaml markdown' -d 'Output format'
+complete -c draconis++ -l compact -x -d 'Single-line output with template'
+complete -c draconis++ -l logo-path -r -d 'Path to logo image'
+complete -c draconis++ -l logo-protocol -x -a 'kitty kitty-direct iterm2' -d 'Logo protocol'
+complete -c draconis++ -l logo-width -x -d 'Logo width in pixels'
+complete -c draconis++ -l logo-height -x -d 'Logo height in pixels'
+complete -c draconis++ -l version -d 'Show version info'
+complete -c draconis++ -l help -d 'Show help message'
+complete -c draconis++ -l benchmark -d 'Show timing for each data source'
+complete -c draconis++ -l show-config-path -d 'Display config file location'
+complete -c draconis++ -l generate-completions -x -a 'bash zsh fish powershell' -d 'Generate shell completions'
+complete -c draconis++ -l list-plugins -d 'List all available plugins'
+complete -c draconis++ -l plugin-info -x -d 'Show detailed plugin information'
+"# }
+    if shell == "powershell" || shell == "pwsh" { return r#"
+# PowerShell completions for draconis++
+Register-ArgumentCompleter -CommandName draconis++ -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $options = @(
+        @{ Name = '-V'; Tooltip = 'Enable verbose logging' }
+        @{ Name = '--verbose'; Tooltip = 'Enable verbose logging' }
+        @{ Name = '-d'; Tooltip = 'Reports any failed readouts' }
+        @{ Name = '--doctor'; Tooltip = 'Reports any failed readouts' }
+        @{ Name = '-l'; Tooltip = 'Set minimum log level' }
+        @{ Name = '--log-level'; Tooltip = 'Set minimum log level' }
+        @{ Name = '--clear-cache'; Tooltip = 'Clears the cache' }
+        @{ Name = '--lang'; Tooltip = 'Set language' }
+        @{ Name = '--ignore-cache'; Tooltip = 'Ignore cache for this run' }
+        @{ Name = '--no-ascii'; Tooltip = 'Disable ASCII art' }
+        @{ Name = '--width'; Tooltip = 'Lay out for this terminal width (0 disables adaptation)' }
+        @{ Name = '--format'; Tooltip = 'Output format' }
+        @{ Name = '--compact'; Tooltip = 'Single-line output with template' }
+        @{ Name = '--logo-path'; Tooltip = 'Path to logo image' }
+        @{ Name = '--logo-protocol'; Tooltip = 'Logo protocol' }
+        @{ Name = '--logo-width'; Tooltip = 'Logo width in pixels' }
+        @{ Name = '--logo-height'; Tooltip = 'Logo height in pixels' }
+        @{ Name = '--version'; Tooltip = 'Show version info' }
+        @{ Name = '--help'; Tooltip = 'Show help message' }
+        @{ Name = '--benchmark'; Tooltip = 'Show timing for each data source' }
+        @{ Name = '--show-config-path'; Tooltip = 'Display config file location' }
+        @{ Name = '--generate-completions'; Tooltip = 'Generate shell completions' }
+        @{ Name = '--list-plugins'; Tooltip = 'List all available plugins' }
+        @{ Name = '--plugin-info'; Tooltip = 'Show detailed plugin information' }
+    )
+
+    $options | Where-Object { $_.Name -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Tooltip)
+    }
+}
+"# }
+    fail drac.Error.new(.InvalidArgument, "Unknown shell: $shell. Supported shells: bash, zsh, fish, powershell")
+}

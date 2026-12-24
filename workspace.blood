@@ -1,0 +1,15 @@
+Workspace {
+    members: [
+        "core/src/Lib",
+        "core/src/Host",
+        "core/src/CLI",
+        "plugins/*",
+        "c-api",
+        "core/examples/*",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

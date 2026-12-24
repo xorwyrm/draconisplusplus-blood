@@ -1,0 +1,709 @@
+/// The `yaml` output format.
+namespace yaml_format
+
+/// Keeps nothing between calls.
+pub struct Plugin {}
+
+pub fn Plugin.create() -> Plugin { Plugin {} }
+pub fn Plugin.set_config(mut p: Plugin, toml: str) fails { drac.Error } {}
+pub fn Plugin.initialize(mut p: Plugin, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) fails { drac.Error } {}
+pub fn Plugin.shutdown(mut p: Plugin) {}
+pub fn Plugin.is_ready(p: Plugin) -> bool { true }
+pub fn Plugin.file_extension(p: Plugin, name: str) -> str { "yaml" }
+
+pub fn metadata() -> drac.PluginMeta {
+    drac.PluginMeta {
+        id: "yaml_format",
+        name: "YAML Format",
+        version: "1.0.0",
+        author: "Draconis++ Team",
+        description: "Provides YAML output formatting for system information using RapidYAML",
+        kind: .OutputFormat,
+        needs_network: false,
+        needs_filesystem: false,
+        needs_admin: false,
+        needs_caching: false,
+    }
+}
+
+pub fn Plugin.format_names(p: Plugin) -> Vec<str> {
+    let names: Vec<str> = ["yaml"]
+    names
+}
+
+/// `data` is `draconis.info.to_map`'s list; `readings` holds each provider's fields.
+pub fn Plugin.format_output(p: Plugin, name: str, data: Vec<drac.Pair>, readings: Vec<drac.Reading>) -> str fails { drac.Error } {
+    let out = std.text.with_capacity(512)
+    out.push("---\n")
+    let any = false
+
+    if drac.plugin.formats.find_data(data, "date") is .Some(i) {
+        any = true
+        out.push("general:\n")
+        emit_text(mut out, 1, "date", data[i].value)
+    }
+
+    if drac.plugin.formats.find_data(data, "weather_temperature") is .Some(ti) {
+        any = true
+        out.push("weather:\n")
+        emit_entry(mut out, 1, "temperature", data[ti].value)
+        if drac.plugin.formats.find_data(data, "weather_town") is .Some(i) {
+            emit_text(mut out, 1, "town", data[i].value)
+        }
+        if drac.plugin.formats.find_data(data, "weather_description") is .Some(i) {
+            emit_text(mut out, 1, "description", data[i].value)
+        }
+    }
+
+    let host_i = drac.plugin.formats.find_data(data, "host")
+    let os_i = drac.plugin.formats.find_data(data, "os")
+    let kernel_i = drac.plugin.formats.find_data(data, "kernel")
+    if host_i.is_some() || os_i.is_some() || kernel_i.is_some() {
+        any = true
+        out.push("system:\n")
+        if host_i is .Some(i) { emit_text(mut out, 1, "host", data[i].value) }
+        if os_i is .Some(i) { emit_text(mut out, 1, "operating_system", data[i].value) }
+        if drac.plugin.formats.find_data(data, "os_name") is .Some(i) { emit_text(mut out, 1, "os_name", data[i].value) }
+        if drac.plugin.formats.find_data(data, "os_version") is .Some(i) { emit_text(mut out, 1, "os_version", data[i].value) }
+        if drac.plugin.formats.find_data(data, "os_id") is .Some(i) { emit_text(mut out, 1, "os_id", data[i].value) }
+        if kernel_i is .Some(i) { emit_text(mut out, 1, "kernel", data[i].value) }
+    }
+
+    let ram_i = drac.plugin.formats.find_data(data, "ram")
+    let disk_i = drac.plugin.formats.find_data(data, "disk")
+    let cpu_i = drac.plugin.formats.find_data(data, "cpu")
+    let gpu_i = drac.plugin.formats.find_data(data, "gpu")
+    let uptime_i = drac.plugin.formats.find_data(data, "uptime")
+    if ram_i.is_some() || disk_i.is_some() || cpu_i.is_some() || gpu_i.is_some() || uptime_i.is_some() {
+        any = true
+        out.push("hardware:\n")
+        if ram_i is .Some(i) {
+            out.push("  memory:\n")
+            emit_entry(mut out, 2, "info", data[i].value)
+            if drac.plugin.formats.find_data(data, "memory_used_bytes") is .Some(j) { emit_entry(mut out, 2, "used_bytes", data[j].value) }
+            if drac.plugin.formats.find_data(data, "memory_total_bytes") is .Some(j) { emit_entry(mut out, 2, "total_bytes", data[j].value) }
+        }
+        if disk_i is .Some(i) {
+            out.push("  disk:\n")
+            emit_entry(mut out, 2, "info", data[i].value)
+            if drac.plugin.formats.find_data(data, "disk_used_bytes") is .Some(j) { emit_entry(mut out, 2, "used_bytes", data[j].value) }
+            if drac.plugin.formats.find_data(data, "disk_total_bytes") is .Some(j) { emit_entry(mut out, 2, "total_bytes", data[j].value) }
+        }
+        if cpu_i is .Some(i) {
+            out.push("  cpu:\n")
+            emit_text(mut out, 2, "model", data[i].value)
+            if drac.plugin.formats.find_data(data, "cpu_cores_physical") is .Some(j) { emit_entry(mut out, 2, "cores_physical", data[j].value) }
+            if drac.plugin.formats.find_data(data, "cpu_cores_logical") is .Some(j) { emit_entry(mut out, 2, "cores_logical", data[j].value) }
+        }
+        if gpu_i is .Some(i) { emit_text(mut out, 1, "gpu", data[i].value) }
+        if uptime_i is .Some(i) {
+            out.push("  uptime:\n")
+            emit_entry(mut out, 2, "formatted", data[i].value)
+            if drac.plugin.formats.find_data(data, "uptime_seconds") is .Some(j) { emit_entry(mut out, 2, "seconds", data[j].value) }
+        }
+    }
+
+    let shell_i = drac.plugin.formats.find_data(data, "shell")
+    let packages_i = drac.plugin.formats.find_data(data, "packages")
+    if shell_i.is_some() || packages_i.is_some() {
+        any = true
+        out.push("software:\n")
+        if shell_i is .Some(i) { emit_text(mut out, 1, "shell", data[i].value) }
+        if packages_i is .Some(i) { emit_entry(mut out, 1, "package_count", data[i].value) }
+    }
+
+    let de_i = drac.plugin.formats.find_data(data, "de")
+    let wm_i = drac.plugin.formats.find_data(data, "wm")
+    if de_i.is_some() || wm_i.is_some() {
+        any = true
+        out.push("environment:\n")
+        if de_i is .Some(i) { emit_text(mut out, 1, "desktop_environment", data[i].value) }
+        if wm_i is .Some(i) { emit_text(mut out, 1, "window_manager", data[i].value) }
+    }
+
+    let any_plugin = for r in readings { if r.fields.is_some() { break true } } else { false }
+    if any_plugin {
+        any = true
+        out.push("plugins:\n")
+        if drac.plugin.formats.readings_sorted(readings) {
+            for r in readings {
+                if r.fields is .Some(fields) {
+                    emit_plugin(mut out, 1, r.id, fields)
+                }
+            }
+        } else {
+            let order = drac.plugin.formats.sorted_reading_order(readings)
+            for oi in order {
+                if readings[oi].fields is .Some(fields) {
+                    emit_plugin(mut out, 1, readings[oi].id, fields)
+                }
+            }
+        }
+    }
+
+    if !any { out.push(" {}\n") }
+    out
+}
+
+priv fn push_indent(mut out: str, level: u64) {
+    let i: u64 = 0
+    while i < level {
+        out.push("  ")
+        i += 1
+    }
+}
+
+priv fn emit_entry(mut out: str, level: u64, key: str, value: str) {
+    push_indent(mut out, level)
+    out.push(key)
+    out.push(": ")
+    emit_scalar(mut out, value, level)
+    out.push("\n")
+}
+
+/// Like `emit_entry` for a value that is always text, even when it reads as `24.10` or `true`.
+priv fn emit_text(mut out: str, level: u64, key: str, value: str) {
+    if value.is_empty() || !(is_number(value) || is_word_value(value)) {
+        emit_entry(mut out, level, key, value)
+        return
+    }
+    push_indent(mut out, level)
+    out.push(key)
+    out.push(": ")
+    emit_dquo(mut out, value)
+    out.push("\n")
+}
+
+/// Whether YAML readers take `s` for a boolean or null.
+priv fn is_word_value(s: str) -> bool {
+    for word in ["true", "false", "yes", "no", "on", "off", "null", "~"] {
+        if std.text.eq_ignore_ascii_case(s, word) { return true }
+    }
+    false
+}
+
+priv fn emit_scalar(mut out: str, s: str, level: u64) {
+    let st = yaml_style(s)
+    if st == 0 {
+        out.push(s)
+    } else if st == 1 {
+        emit_squo(mut out, s, level)
+    } else {
+        emit_dquo(mut out, s)
+    }
+}
+
+priv fn emit_dquo(mut out: str, s: str) {
+    out.push("\"")
+    let n = s.len()
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 8 {
+            if i > pos { out.push(s[pos..i]) }
+            if b == 34 {
+                out.push("\\\"")
+            } else if b == 92 {
+                out.push("\\\\")
+            } else if b == 10 {
+                out.push("\\n")
+            } else if b == 13 {
+                out.push("\\r")
+            } else {
+                out.push("\\b")
+            }
+            pos = i + 1
+        } else if b < 32 || b == 127 {
+            if i > pos { out.push(s[pos..i]) }
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
+            pos = i + 1
+        }
+        i += 1
+    }
+    if pos < n { out.push(s[pos..n]) }
+    out.push("\"")
+}
+
+priv fn emit_squo(mut out: str, s: str, level: u64) {
+    out.push("'")
+    let n = s.len()
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 10 {
+            if i > pos { out.push(s[pos..i]) }
+            let k: u64 = 0
+            while i < n && s.byte(i) == 10 {
+                k += 1
+                i += 1
+            }
+            let j: u64 = 0
+            while j < k + 1 {
+                out.push("\n")
+                j += 1
+            }
+            let t: u64 = 0
+            while t < level + 1 {
+                out.push("  ")
+                t += 1
+            }
+            pos = i
+        } else {
+            if b == 39 {
+                if i + 1 > pos { out.push(s[pos..i + 1]) }
+                out.push("'")
+                pos = i + 1
+            }
+            i += 1
+        }
+    }
+    if pos < n { out.push(s[pos..n]) }
+    out.push("'")
+}
+
+priv fn emit_plugin(mut out: str, level: u64, id: str, fields: [drac.FieldEntry]) {
+    push_indent(mut out, level)
+    emit_scalar(mut out, id, level)
+    out.push(":")
+    if fields.len() == 0 {
+        out.push(" {}\n")
+        return
+    }
+    out.push("\n")
+    emit_object_entries(mut out, level + 1, fields, true)
+}
+
+priv fn emit_object_entries(mut out: str, level: u64, entries: [drac.FieldEntry], do_indent: bool) {
+    if drac.plugin.formats.field_keys_sorted(entries) {
+        let first = do_indent
+        for entry in entries {
+            emit_field_entry(mut out, level, first, entry.key, entry.value)
+            first = true
+        }
+    } else {
+        let order = drac.plugin.formats.sorted_field_order(entries)
+        let first = do_indent
+        for oi in order {
+            emit_field_entry(mut out, level, first, entries[oi].key, entries[oi].value)
+            first = true
+        }
+    }
+}
+
+priv fn emit_field_entry(
+    mut out: str,
+    level: u64,
+    do_indent: bool,
+    key: str,
+    value: drac.Field
+) {
+    if do_indent { push_indent(mut out, level) }
+    emit_dquo(mut out, key)
+    out.push(":")
+    emit_field_value(mut out, level, value)
+}
+
+priv fn emit_field_value(mut out: str, level: u64, value: drac.Field) {
+    match value {
+        .Bool(b) => {
+            out.push(" ")
+            if b { out.push("true") } else { out.push("false") }
+            out.push("\n")
+        }
+        .Int(i) => {
+            out.push(" ")
+            std.text.push_i64(mut out, i)
+            out.push("\n")
+        }
+        .UInt(u) => {
+            out.push(" ")
+            std.text.push_u64(mut out, u)
+            out.push("\n")
+        }
+        .Float(f) => {
+            out.push(" ")
+            drac.plugin.formats.push_float(mut out, f, .Yaml)
+            out.push("\n")
+        }
+        .Text(t) => {
+            out.push(" ")
+            emit_dquo(mut out, t)
+            out.push("\n")
+        }
+        .List(items) => {
+            if items.len() == 0 {
+                out.push(" []\n")
+            } else {
+                out.push("\n")
+                emit_seq(mut out, level + 1, items, true)
+            }
+        }
+        .Object(entries) => {
+            if entries.len() == 0 {
+                out.push(" {}\n")
+            } else {
+                out.push("\n")
+                emit_object_entries(mut out, level + 1, entries, true)
+            }
+        }
+    }
+}
+
+priv fn emit_seq(mut out: str, level: u64, items: [drac.Field], do_indent: bool) {
+    let first = do_indent
+    for item in items {
+        match item {
+            .Bool(b) => {
+                if first { push_indent(mut out, level) }
+                out.push("- ")
+                if b { out.push("true") } else { out.push("false") }
+                out.push("\n")
+            }
+            .Int(i) => {
+                if first { push_indent(mut out, level) }
+                out.push("- ")
+                std.text.push_i64(mut out, i)
+                out.push("\n")
+            }
+            .UInt(u) => {
+                if first { push_indent(mut out, level) }
+                out.push("- ")
+                std.text.push_u64(mut out, u)
+                out.push("\n")
+            }
+            .Float(f) => {
+                if first { push_indent(mut out, level) }
+                out.push("- ")
+                drac.plugin.formats.push_float(mut out, f, .Yaml)
+                out.push("\n")
+            }
+            .Text(t) => {
+                if first { push_indent(mut out, level) }
+                out.push("- ")
+                emit_dquo(mut out, t)
+                out.push("\n")
+            }
+            .List(sub) => {
+                if first { push_indent(mut out, level) }
+                out.push("-")
+                if sub.len() == 0 {
+                    out.push(" []\n")
+                } else {
+                    out.push(" ")
+                    emit_seq(mut out, level + 1, sub, false)
+                }
+            }
+            .Object(entries) => {
+                if first { push_indent(mut out, level) }
+                out.push("-")
+                if entries.len() == 0 {
+                    out.push(" {}\n")
+                } else {
+                    out.push(" ")
+                    emit_object_entries(mut out, level + 1, entries, false)
+                }
+            }
+        }
+        first = true
+    }
+}
+
+// Scalar style selection copied from RapidYAML's emitter.
+
+priv fn is_ws_yn(c: u8) -> bool {
+    c == ' ' || c == 10 || c == 9
+}
+
+priv fn yaml_style(s: str) -> u8 {
+    let n = s.len()
+    if n > 0 {
+        if is_ws_yn(s.byte(0)) || is_ws_yn(s.byte(n - 1)) { return 2 }
+        if !query_plain(s) {
+            if query_squo(s) { return 1 }
+            return 2
+        }
+        return 0
+    }
+    1
+}
+
+priv fn query_squo(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if s.byte(i) == 10 {
+            let b = s.byte(i + 1)
+            if b == ' ' || b == 9 { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn forbidden_start(b: u8) -> bool {
+    b == '-' || b == ':' || b == '?' || b == '*' || b == '&' || b == ',' || b == 39 || b == 34 ||
+    b == '{' || b == '}' || b == '[' || b == ']' || b == '|' || b == '>' || b == '%' || b == '#' ||
+    b == '@' || b == '`' || b == 13
+}
+
+priv fn begins_numberish(s: str) -> bool {
+    let b = s.byte(0)
+    (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '+'
+}
+
+priv fn query_plain(s: str) -> bool {
+    let n = s.len()
+    if n >= 2 && s.byte(0) == '-' && s.byte(1) == '.' {
+        if s == "-.inf" || s == "-.INF" { return true }
+        if is_number(s[2..n]) { return true }
+    } else if begins_numberish(s) && is_number(s) {
+        return true
+    }
+    if s == ":" { return false }
+    if forbidden_start(s.byte(0)) { return false }
+    let lb = s.byte(n - 1)
+    if lb == ':' || lb == '#' { return false }
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 10 || c == '#' || c == ':' || c == '[' || c == ']' || c == '{' || c == '}' || c == ',' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_number(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == 10 || c == 13 || c == 9 { return false }
+        i += 1
+    }
+    if is_uint_full(s) { return true }
+    if is_int_full(s) { return true }
+    is_real_full(s)
+}
+
+priv fn is_uint_full(s: str) -> bool {
+    let start: u64 = 0
+    if s.byte(0) == '-' { return false }
+    if s.byte(0) == '+' { start = 1 }
+    integral_full(s, start)
+}
+
+priv fn is_int_full(s: str) -> bool {
+    let start: u64 = 0
+    let b = s.byte(0)
+    if b == '+' || b == '-' { start = 1 }
+    integral_full(s, start)
+}
+
+priv fn is_hex_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn integral_full(s: str, start: u64) -> bool {
+    let n = s.len()
+    if start >= n { return false }
+    if n >= start + 3 {
+        if s.byte(start) != '0' {
+            let i = start
+            while i < n {
+                let c = s.byte(i)
+                if c < '0' || c > '9' { return false }
+                i += 1
+            }
+            return true
+        }
+        let next = s.byte(start + 1)
+        if next == 'x' || next == 'X' {
+            let i = start + 2
+            while i < n {
+                if !is_hex_char(s.byte(i)) { return false }
+                i += 1
+            }
+            return true
+        }
+        if next == 'b' || next == 'B' {
+            let i = start + 2
+            while i < n {
+                let c = s.byte(i)
+                if c != '0' && c != '1' { return false }
+                i += 1
+            }
+            return true
+        }
+        if next == 'o' || next == 'O' {
+            let i = start + 2
+            while i < n {
+                let c = s.byte(i)
+                if c < '0' || c > '7' { return false }
+                i += 1
+            }
+            return true
+        }
+    }
+    let i = start
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn word_exact(s: str, pos: u64, word: str) -> bool {
+    if s.len() != pos + word.len() { return false }
+    let i: u64 = 0
+    while i < word.len() {
+        if s.byte(pos + i) != word.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_real_full(s: str) -> bool {
+    let n = s.len()
+    let start: u64 = 0
+    let b = s.byte(0)
+    if b == '+' || b == '-' { start = 1 }
+    if start >= n { return false }
+    if n >= start + 3 {
+        let c = s.byte(start)
+        if c == 'i' {
+            if word_exact(s, start + 1, "nfinity") { return true }
+            return word_exact(s, start + 1, "nf")
+        }
+        if c == 'n' {
+            return word_exact(s, start + 1, "an")
+        }
+        if c == '0' {
+            let next = s.byte(start + 1)
+            if next == 'x' || next == 'X' { return real_hex_full(s, start + 2) }
+            if next == 'b' || next == 'B' { return real_bin_full(s, start + 2) }
+            if next == 'o' || next == 'O' { return real_oct_full(s, start + 2) }
+            return real_dec_full(s, start)
+        }
+        return real_dec_full(s, start)
+    }
+    real_dec_full(s, start)
+}
+
+priv fn real_dec_full(s: str, start: u64) -> bool {
+    let n = s.len()
+    let pos = start
+    let intchars = false
+    let fracchars = false
+    let saw_dot = false
+    while pos < n {
+        let c = s.byte(pos)
+        if c >= '0' && c <= '9' {
+            if saw_dot { fracchars = true } else { intchars = true }
+            pos += 1
+        } else if c == '.' && !saw_dot {
+            saw_dot = true
+            pos += 1
+        } else if c == 'e' || c == 'E' {
+            if !intchars && !fracchars { return false }
+            pos += 1
+            if pos >= n { return false }
+            let s0 = s.byte(pos)
+            if s0 == '+' || s0 == '-' { pos += 1 }
+            let powchars = false
+            while pos < n {
+                let d = s.byte(pos)
+                if d >= '0' && d <= '9' {
+                    powchars = true
+                    pos += 1
+                } else {
+                    return false
+                }
+            }
+            return powchars
+        } else {
+            return false
+        }
+    }
+    intchars || fracchars
+}
+
+priv fn real_digits_full(s: str, start: u64, mode: u8) -> bool {
+    let n = s.len()
+    let pos = start
+    let intchars = false
+    let fracchars = false
+    let state: u8 = 0
+    while pos < n {
+        let c = s.byte(pos)
+        let is_dig = digit_in_mode(c, mode)
+        if state == 0 {
+            if is_dig {
+                intchars = true
+                pos += 1
+            } else if c == '.' {
+                state = 1
+                pos += 1
+            } else if c == 'p' || c == 'P' {
+                state = 2
+                pos += 1
+            } else {
+                return false
+            }
+        } else if state == 1 {
+            if is_dig {
+                fracchars = true
+                pos += 1
+            } else if c == 'p' || c == 'P' {
+                state = 2
+                pos += 1
+            } else {
+                return false
+            }
+        } else {
+            if pos + 1 >= n { return false }
+            let c0 = s.byte(pos)
+            if c0 != '+' && c0 != '-' { return false }
+            if !intchars && !fracchars { return false }
+            pos += 1
+            let powchars = false
+            while pos < n {
+                let d = s.byte(pos)
+                if d >= '0' && d <= '9' {
+                    powchars = true
+                    pos += 1
+                } else {
+                    return false
+                }
+            }
+            return powchars
+        }
+    }
+    if state == 2 { return false }
+    if state == 0 { return intchars }
+    intchars || fracchars
+}
+
+priv fn digit_in_mode(c: u8, mode: u8) -> bool {
+    if mode == 0 { return is_hex_char(c) }
+    if mode == 1 { return c == '0' || c == '1' }
+    c >= '0' && c <= '7'
+}
+
+priv fn real_hex_full(s: str, start: u64) -> bool {
+    real_digits_full(s, start, 0)
+}
+
+priv fn real_bin_full(s: str, start: u64) -> bool {
+    real_digits_full(s, start, 1)
+}
+
+priv fn real_oct_full(s: str, start: u64) -> bool {
+    real_digits_full(s, start, 2)
+}

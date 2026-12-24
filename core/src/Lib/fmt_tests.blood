@@ -1,0 +1,8 @@
+/// Port of the plugin field formatting case in core/tests/test_performance_helpers.cpp.
+namespace drac.fmt_tests
+
+test "nested plugin fields format in one pass" {
+    let items: Vec<drac.Field> = [.Int(42), .Text("value")]
+    let value = drac.Field.Object([drac.FieldEntry { key: "items", value: .List(items) }])
+    assert drac.fmt.field(value) == "items: 42, value"
+}

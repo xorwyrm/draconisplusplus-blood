@@ -1,0 +1,24 @@
+Package {
+    name: "drac"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: ["sysinfo", "statvfs", "getuid", "sched_getaffinity", "drac_cpu_brand", "drac_become", "setenv", "unsetenv", "drac_library_supported", "drac_library_open", "drac_library_open_error", "drac_library_open_code", "drac_library_close", "drac_library_metadata", "drac_library_set_config", "drac_library_is_enabled", "drac_library_start", "drac_library_error", "drac_library_collect", "drac_library_reading", "drac_library_format", "drac_library_formatted", "drac_native_error", "drac_native_kernel", "drac_native_host", "drac_native_cpu_model", "drac_native_gpu_model", "drac_native_window_manager", "drac_native_desktop", "drac_native_os", "drac_native_cpu_cores", "drac_native_memory", "drac_native_boot_mark", "drac_native_uptime", "drac_native_battery", "drac_native_disk_usage", "drac_native_system_disk", "drac_native_disk_by_path", "drac_native_primary_iface", "drac_native_primary_display", "drac_native_disks", "drac_native_ifaces", "drac_native_displays", "drac_native_shell", "drac_native_user", "drac_native_console_size", "drac_native_adapters", "drac_native_has_ip", "drac_now_playing", "drac_now_playing_start", "_putenv_s", "drac_container_pipe_get", "drac_container_wslc"]
+        common: Link { c_sources: ["c/library.c"] }
+        linux: Link { c_sources: ["c/become.c", "c/cpu.c"] }
+        macos: Link {
+            c_sources: ["c/native.c", "c/macos.c"]
+            c_flags: ["-Wall", "-Wextra"]
+            libs: ["objc"]
+        }
+        // libvcruntime: the program must also start where the Visual C++ runtime isn't installed.
+        windows: Link {
+            c_sources: ["c/native.c", "c/windows.c"]
+            c_flags: ["-D_CRT_SECURE_NO_WARNINGS", "-Wall", "-Wextra"]
+            libs: ["libvcruntime", "advapi32"]
+        }
+    }
+}

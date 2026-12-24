@@ -1,0 +1,214 @@
+/// Port of the cache cases in core/tests/test_performance_helpers.cpp.
+namespace drac.cache_tests
+
+priv fn keep_str(value: str) -> str fails { drac.Error } { value.clone() }
+priv fn keep_u64(value: u64) -> u64 fails { drac.Error } { value }
+
+priv fn get_str(mut cache: drac.cache.Cache, key: str, policy: drac.cache.Policy, value: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
+    cache.get_or<str>(key, policy, { => keep_str(value)? })?
+}
+
+priv fn get_u64(mut cache: drac.cache.Cache, key: str, policy: drac.cache.Policy, value: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
+    cache.get_or<u64>(key, policy, { => keep_u64(value)? })?
+}
+
+priv fn get_set_str(mut cache: drac.cache.Cache, key: str, value: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
+    cache.get_or_set<str>(key, { => keep_str(value)? })?
+}
+
+test "typed memory cache reuses values without refetching" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = drac.cache.Cache.at(tmp.path())
+        let policy = drac.cache.Policy.in_memory()
+        let first = get_str(mut cache, "typed_memory_hit", policy, "cached")?
+        let second = get_str(mut cache, "typed_memory_hit", policy, "refetched")?
+        assert first == "cached"
+        assert second == "cached"
+    }
+}
+
+test "typed memory cache evicts type mismatches" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = drac.cache.Cache.at(tmp.path())
+        let policy = drac.cache.Policy.in_memory()
+        assert get_u64(mut cache, "typed_memory_mismatch", policy, 42)? == 42
+        let result = get_str(mut cache, "typed_memory_mismatch", policy, "replacement")?
+        assert result == "replacement"
+    }
+}
+
+test "temporary disk entries promote into typed memory" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let key = "disk_promotion"
+        let first_cache = drac.cache.Cache.at(tmp.path())
+        let first = get_str(mut first_cache, key, drac.cache.Policy.temp_directory(), "from_disk")?
+        assert first == "from_disk"
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), "temp/$key"))?
+        let second_cache = drac.cache.Cache.at(tmp.path())
+        let second = get_str(mut second_cache, key, drac.cache.Policy.temp_directory(), "fallback")?
+        assert second == "from_disk"
+    }
+}
+
+test "corrupt disk entries are replaced atomically" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let key = "corrupt_entry"
+        let cache_dir = std.path.join(tmp.path(), "temp")
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write(std.path.join(cache_dir, key), std.bytes.of_str("not-beve"))?
+        let cache = drac.cache.Cache.at(tmp.path())
+        let repaired = get_str(mut cache, key, drac.cache.Policy.temp_directory(), "repaired")?
+        assert repaired == "repaired"
+        let entries = std.sys.Fs.list(cache_dir)?
+        let has_temporary_file = false
+        for entry in entries {
+            if entry.name.starts_with("$key.tmp.") {
+                has_temporary_file = true
+            }
+        }
+        assert !has_temporary_file
+        assert entries.len() == 1
+        let verification_cache = drac.cache.Cache.at(tmp.path())
+        let verified = get_str(mut verification_cache, key, drac.cache.Policy.temp_directory(), "fallback")?
+        assert verified == "repaired"
+    }
+}
+
+test "cache invalidation never removes unrelated temp files" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sentinel_path = std.path.join(tmp.path(), "draconis_unrelated_sentinel")
+        std.sys.Fs.write(sentinel_path, std.bytes.of_str("keep"))?
+        let key = "invalidate_all_owned"
+        let cache = drac.cache.Cache.at(tmp.path())
+        assert get_str(mut cache, key, drac.cache.Policy.temp_directory(), "owned")? == "owned"
+        let removed_count = cache.invalidate_all()
+        assert removed_count >= 1
+        assert std.sys.Fs.exists(sentinel_path)?
+        assert !(std.sys.Fs.exists(std.path.join(tmp.path(), "temp/$key"))?)
+    }
+}
+
+test "expired memory entries refetch" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = drac.cache.Cache.at(tmp.path())
+        let immediate_expiry = drac.cache.Policy { place: .Memory, ttl_s: .Some(0) }
+        let first = get_u64(mut cache, "immediate_expiry", immediate_expiry, 1)?
+        let second = get_u64(mut cache, "immediate_expiry", immediate_expiry, 2)?
+        assert first == 1
+        assert second == 2
+    }
+}
+
+test "expired disk entries are removed and refetched" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let key = "expired_disk_entry"
+        let immediate_expiry = drac.cache.Policy { place: .Temp, ttl_s: .Some(0) }
+        let first_cache = drac.cache.Cache.at(tmp.path())
+        assert get_str(mut first_cache, key, immediate_expiry, "expired")? == "expired"
+        let second_cache = drac.cache.Cache.at(tmp.path())
+        let replacement = get_str(mut second_cache, key, immediate_expiry, "replacement")?
+        assert replacement == "replacement"
+    }
+}
+
+test "cache keys cannot escape cache directories" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let filename = "path_escape"
+        let unsafe_key = "../$filename"
+        let escaped_path = std.path.join(tmp.path(), filename)
+        let cache = drac.cache.Cache.at(tmp.path())
+        let result = get_str(mut cache, unsafe_key, drac.cache.Policy.temp_directory(), "memory_only")?
+        assert result == "memory_only"
+        assert !(std.sys.Fs.exists(escaped_path)?)
+    }
+}
+
+test "a stricter policy constrains an existing memory hit" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = drac.cache.Cache.at(tmp.path())
+        assert get_u64(mut cache, "policy_change", drac.cache.Policy.never_expire(), 1)? == 1
+        let expire_now = drac.cache.Policy { place: .Memory, ttl_s: .Some(0) }
+        let result = get_u64(mut cache, "policy_change", expire_now, 2)?
+        assert result == 2
+    }
+}
+
+test "plugin cache shares bypass and key confinement" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let directory = std.path.join(tmp.path(), "plugin-view")
+        let cache = drac.cache.Cache.at(directory)
+        let policy = drac.cache.Policy { place: .Persistent, ttl_s: .Some(600) }
+        let never = drac.cache.Policy { place: .Persistent, ttl_s: .None }
+        cache.put<str>("normal", "value", policy)
+        assert cache.get<str>("normal", never) == .Some("value")
+        cache.ignore = true
+        assert cache.get<str>("normal", never) == .None
+        cache.put<str>("bypassed", "not written", policy)
+        cache.ignore = false
+        assert cache.get<str>("bypassed", never) == .None
+        let keys: Vec<str> = ["../outside", "..\\outside", "file:stream", "/absolute"]
+        for key in keys {
+            cache.put<str>(key.clone(), "invalid", policy)
+            assert cache.get<str>(key, never) == .None
+        }
+        assert !(std.sys.Fs.exists(std.path.join(directory, "outside"))?)
+    }
+}
+
+test "invalidation drops stamped facts" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracstampclear")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let writer = drac.cache.Cache.at(tmp.path())
+        writer.put_stamped<u64>("n", "one", 149)
+        writer.put_stamped<u64>("m", "one", 7)
+        writer.flush()
+        let fresh = drac.cache.Cache.at(tmp.path())
+        fresh.invalidate("n")
+        assert fresh.get_stamped<u64>("n", "one") is .None
+        assert fresh.get_stamped<u64>("m", "one") == .Some(7)
+        fresh.flush()
+        let reader = drac.cache.Cache.at(tmp.path())
+        assert reader.get_stamped<u64>("n", "one") is .None
+        assert reader.get_stamped<u64>("m", "one") == .Some(7)
+        assert fresh.invalidate_all() >= 1
+        assert fresh.get_stamped<u64>("m", "one") is .None
+        let after = drac.cache.Cache.at(tmp.path())
+        assert after.get_stamped<u64>("m", "one") is .None
+        fresh.flush()
+        assert !(std.sys.Fs.exists(std.path.join(tmp.path(), "persistent/facts"))?)
+    }
+}
+
+test "disabled caching always fetches" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccache")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = drac.cache.Cache.at(tmp.path())
+        cache.ignore = true
+        let first = get_set_str(mut cache, "disabled", "first")?
+        let second = get_set_str(mut cache, "disabled", "second")?
+        assert first == "first"
+        assert second == "second"
+    }
+}

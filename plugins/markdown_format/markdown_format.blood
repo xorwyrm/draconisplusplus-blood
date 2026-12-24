@@ -1,0 +1,259 @@
+/// The `markdown` output format.
+namespace markdown_format
+
+/// Keeps nothing between calls.
+pub struct Plugin {}
+
+pub fn Plugin.create() -> Plugin { Plugin {} }
+pub fn Plugin.set_config(mut p: Plugin, toml: str) fails { drac.Error } {}
+pub fn Plugin.initialize(mut p: Plugin, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) fails { drac.Error } {}
+pub fn Plugin.shutdown(mut p: Plugin) {}
+pub fn Plugin.is_ready(p: Plugin) -> bool { true }
+pub fn Plugin.file_extension(p: Plugin, name: str) -> str { "md" }
+
+pub fn metadata() -> drac.PluginMeta {
+    drac.PluginMeta {
+        id: "markdown_format",
+        name: "Markdown Format",
+        version: "1.0.0",
+        author: "Draconis++ Team",
+        description: "Provides markdown output formatting for system information",
+        kind: .OutputFormat,
+        needs_network: false,
+        needs_filesystem: false,
+        needs_admin: false,
+        needs_caching: false,
+    }
+}
+
+pub fn Plugin.format_names(p: Plugin) -> Vec<str> {
+    let names: Vec<str> = ["markdown"]
+    names
+}
+
+/// `data` is `draconis.info.to_map`'s list; `readings` holds each provider's fields.
+pub fn Plugin.format_output(p: Plugin, name: str, data: Vec<drac.Pair>, readings: Vec<drac.Reading>) -> str fails { drac.Error } {
+    let out = std.text.with_capacity(512)
+    out.push("# System Information\n\n")
+
+    let date_i = drac.plugin.formats.find_data(data, "date")
+    let weather = std.text.with_capacity(64)
+    let has_weather = false
+    if drac.plugin.formats.find_data(data, "weather_temperature") is .Some(ti) {
+        if drac.plugin.formats.parse_f64_like(data[ti].value) is .Some(t) {
+            let rounded = drac.plugin.formats.lround_like(t)
+            std.text.push_i64(mut weather, rounded)
+            weather.push("°")
+            if drac.plugin.formats.find_data(data, "weather_town") is .Some(wi) {
+                weather.push(" in ")
+                weather.push(data[wi].value)
+            } else if drac.plugin.formats.find_data(data, "weather_description") is .Some(di) {
+                weather.push(", ")
+                weather.push(data[di].value)
+            }
+            has_weather = true
+        }
+    }
+    if date_i.is_some() || has_weather {
+        out.push("## General\n\n")
+        if date_i is .Some(i) {
+            out.push("- **Date**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if has_weather {
+            out.push("- **Weather**: ")
+            out.push(weather)
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+
+    let host_i = drac.plugin.formats.find_data(data, "host")
+    let os_i = drac.plugin.formats.find_data(data, "os")
+    let kernel_i = drac.plugin.formats.find_data(data, "kernel")
+    if host_i.is_some() || os_i.is_some() || kernel_i.is_some() {
+        out.push("## System\n\n")
+        if host_i is .Some(i) {
+            out.push("- **Host**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if os_i is .Some(i) {
+            out.push("- **OS**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if kernel_i is .Some(i) {
+            out.push("- **Kernel**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+
+    let ram_i = drac.plugin.formats.find_data(data, "ram")
+    let disk_i = drac.plugin.formats.find_data(data, "disk")
+    let cpu_i = drac.plugin.formats.find_data(data, "cpu")
+    let gpu_i = drac.plugin.formats.find_data(data, "gpu")
+    let uptime_i = drac.plugin.formats.find_data(data, "uptime")
+    if ram_i.is_some() || disk_i.is_some() || cpu_i.is_some() || gpu_i.is_some() || uptime_i.is_some() {
+        out.push("## Hardware\n\n")
+        if ram_i is .Some(i) {
+            out.push("- **RAM**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if disk_i is .Some(i) {
+            out.push("- **Disk**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if cpu_i is .Some(i) {
+            out.push("- **CPU**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if gpu_i is .Some(i) {
+            out.push("- **GPU**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if uptime_i is .Some(i) {
+            out.push("- **Uptime**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+
+    let shell_i = drac.plugin.formats.find_data(data, "shell")
+    let packages_count: Option<u64> = .None
+    if drac.plugin.formats.find_data(data, "packages") is .Some(pi) {
+        packages_count = drac.plugin.formats.parse_u64_like(data[pi].value)
+    }
+    let has_packages = false
+    if packages_count is .Some(v) {
+        if v > 0 { has_packages = true }
+    }
+    if shell_i.is_some() || has_packages {
+        out.push("## Software\n\n")
+        if shell_i is .Some(i) {
+            out.push("- **Shell**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if has_packages {
+            if packages_count is .Some(v) {
+                out.push("- **Packages**: ")
+                std.text.push_u64(mut out, v)
+                out.push("\n")
+            }
+        }
+        out.push("\n")
+    }
+
+    let de_i = drac.plugin.formats.find_data(data, "de")
+    let wm_i = drac.plugin.formats.find_data(data, "wm")
+    if de_i.is_some() || wm_i.is_some() {
+        out.push("## Environment\n\n")
+        if de_i is .Some(i) {
+            out.push("- **Desktop Environment**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        if wm_i is .Some(i) {
+            out.push("- **Window Manager**: ")
+            out.push(data[i].value)
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+
+    let any_plugin = for r in readings { if r.fields.is_some() { break true } } else { false }
+    if any_plugin {
+        out.push("## Plugin Data\n\n")
+        if drac.plugin.formats.readings_sorted(readings) {
+            for r in readings {
+                if r.fields is .Some(fields) {
+                    emit_plugin(mut out, r.id, fields)
+                }
+            }
+        } else {
+            let order = drac.plugin.formats.sorted_reading_order(readings)
+            for oi in order {
+                if readings[oi].fields is .Some(fields) {
+                    emit_plugin(mut out, readings[oi].id, fields)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn emit_plugin(mut out: str, id: str, fields: [drac.FieldEntry]) {
+    out.push("### ")
+    out.push(id)
+    out.push("\n\n")
+    if drac.plugin.formats.field_keys_sorted(fields) {
+        for entry in fields {
+            emit_plugin_field(mut out, entry)
+        }
+    } else {
+        let order = drac.plugin.formats.sorted_field_order(fields)
+        for oi in order {
+            emit_plugin_field(mut out, fields[oi])
+        }
+    }
+    out.push("\n")
+}
+
+priv fn emit_plugin_field(mut out: str, entry: drac.FieldEntry) {
+    out.push("- **")
+    out.push(entry.key)
+    out.push("**: ")
+    append_field(mut out, entry.value)
+    out.push("\n")
+}
+
+priv fn append_field(mut out: str, value: drac.Field) {
+    match value {
+        .Bool(b) => {
+            if b { out.push("true") } else { out.push("false") }
+        }
+        .Int(i) => std.text.push_i64(mut out, i)
+        .UInt(u) => std.text.push_u64(mut out, u)
+        .Float(f) => drac.plugin.formats.push_float(mut out, f, .Markdown)
+        .Text(t) => out.push(t)
+        .List(items) => {
+            let first = true
+            for item in items {
+                if !first { out.push(", ") }
+                first = false
+                append_field(mut out, item)
+            }
+        }
+        .Object(entries) => {
+            if drac.plugin.formats.field_keys_sorted(entries) {
+                let first = true
+                for entry in entries {
+                    first = append_object_entry(mut out, first, entry)
+                }
+            } else {
+                let order = drac.plugin.formats.sorted_field_order(entries)
+                let first = true
+                for oi in order {
+                    first = append_object_entry(mut out, first, entries[oi])
+                }
+            }
+        }
+    }
+}
+
+priv fn append_object_entry(mut out: str, first: bool, entry: drac.FieldEntry) -> bool {
+    if !first { out.push(", ") }
+    out.push(entry.key)
+    out.push(": ")
+    append_field(mut out, entry.value)
+    false
+}

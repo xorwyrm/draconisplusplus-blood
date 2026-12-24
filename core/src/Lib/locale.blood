@@ -1,0 +1,302 @@
+/// Row labels and phrases in the user's language.
+namespace drac.locale
+
+@derive(Eq, Show)
+pub struct Locale { pub code: str }
+
+/// A language with translations, as `localization::Language`.
+@derive(Eq, Show)
+pub struct Language {
+    pub code: str
+    pub display_name: str
+    pub fallback: str
+}
+
+/// The languages with translation data, in the C++ order.
+pub fn available_languages() -> Vec<Language> {
+    let out: Vec<Language> = [
+        Language { code: "en", display_name: "English", fallback: "en" },
+        Language { code: "es", display_name: "Español", fallback: "en" },
+        Language { code: "fr", display_name: "Français", fallback: "en" },
+        Language { code: "de", display_name: "Deutsch", fallback: "en" },
+    ]
+    out
+}
+
+priv fn own_range(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+priv fn find_byte_in(s: str, from: u64, to: u64, b: u8) -> Option<u64> {
+    let i = from
+    while i < to {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_supported(code: str) -> bool {
+    code == "en" || code == "es" || code == "fr" || code == "de"
+}
+
+/// `en_US.UTF-8` -> `en`: the text before the first `.`, then before the first `_`.
+pub fn extract_language_code(s: str) -> str {
+    let lang_end = match find_byte_in(s, 0, s.len(), '.') {
+        .Some(d) => d,
+        .None => s.len(),
+    }
+    let end = match find_byte_in(s, 0, lang_end, '_') {
+        .Some(u) => u,
+        .None => lang_end,
+    }
+    own_range(s, 0, end)
+}
+
+/// `LANG` when set, else `LC_ALL`, else English.
+pub fn system_language() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LANG") {
+        .Some(v) => return extract_language_code(v),
+        .None => {},
+    }
+    match std.sys.Env.var("LC_ALL") {
+        .Some(v) => return extract_language_code(v),
+        .None => {},
+    }
+    "en"
+}
+
+/// `requested` when it's supported, else the system language, else English.
+pub fn Locale.pick(requested: Option<str>) -> Locale needs { std.sys.Env } {
+    match requested {
+        .Some(r) => {
+            if is_supported(r) { return Locale { code: r.clone() } }
+        },
+        .None => {},
+    }
+    let sys = system_language()
+    if is_supported(sys) { return Locale { code: sys } }
+    Locale { code: "en" }
+}
+
+priv fn english_text(key: str) -> Option<str> {
+    if key == "hello" { return .Some("Hello {0}!") }
+    if key == "date" { return .Some("Date") }
+    if key == "weather" { return .Some("Weather") }
+    if key == "host" { return .Some("Host") }
+    if key == "os" { return .Some("OS") }
+    if key == "kernel" { return .Some("Kernel") }
+    if key == "ram" { return .Some("RAM") }
+    if key == "disk" { return .Some("Disk") }
+    if key == "cpu" { return .Some("CPU") }
+    if key == "gpu" { return .Some("GPU") }
+    if key == "uptime" { return .Some("Uptime") }
+    if key == "shell" { return .Some("Shell") }
+    if key == "packages" { return .Some("Packages") }
+    if key == "wm" { return .Some("WM") }
+    if key == "de" { return .Some("DE") }
+    if key == "playing" { return .Some("Playing ") }
+    if key == "celsius" { return .Some("C") }
+    if key == "fahrenheit" { return .Some("F") }
+    if key == "unknown" { return .Some("Unknown") }
+    .None
+}
+
+priv fn spanish_text(key: str) -> Option<str> {
+    if key == "hello" { return .Some("¡Hola {0}!") }
+    if key == "date" { return .Some("Fecha") }
+    if key == "weather" { return .Some("Clima") }
+    if key == "host" { return .Some("Host") }
+    if key == "os" { return .Some("SO") }
+    if key == "kernel" { return .Some("Kernel") }
+    if key == "ram" { return .Some("RAM") }
+    if key == "disk" { return .Some("Disco") }
+    if key == "cpu" { return .Some("CPU") }
+    if key == "gpu" { return .Some("GPU") }
+    if key == "uptime" { return .Some("Tiempo de actividad") }
+    if key == "shell" { return .Some("Shell") }
+    if key == "packages" { return .Some("Paquetes") }
+    if key == "wm" { return .Some("WM") }
+    if key == "de" { return .Some("DE") }
+    if key == "playing" { return .Some("Reproduciendo ") }
+    if key == "celsius" { return .Some("C") }
+    if key == "fahrenheit" { return .Some("F") }
+    if key == "unknown" { return .Some("Desconocido") }
+    .None
+}
+
+priv fn french_text(key: str) -> Option<str> {
+    if key == "hello" { return .Some("Bonjour {0}!") }
+    if key == "date" { return .Some("Date") }
+    if key == "weather" { return .Some("Météo") }
+    if key == "host" { return .Some("Hôte") }
+    if key == "os" { return .Some("OS") }
+    if key == "kernel" { return .Some("Noyau") }
+    if key == "ram" { return .Some("RAM") }
+    if key == "disk" { return .Some("Disque") }
+    if key == "cpu" { return .Some("CPU") }
+    if key == "gpu" { return .Some("GPU") }
+    if key == "uptime" { return .Some("Temps d'activité") }
+    if key == "shell" { return .Some("Shell") }
+    if key == "packages" { return .Some("Paquets") }
+    if key == "wm" { return .Some("WM") }
+    if key == "de" { return .Some("DE") }
+    if key == "playing" { return .Some("Lecture ") }
+    if key == "celsius" { return .Some("C") }
+    if key == "fahrenheit" { return .Some("F") }
+    if key == "unknown" { return .Some("Inconnu") }
+    .None
+}
+
+priv fn german_text(key: str) -> Option<str> {
+    if key == "hello" { return .Some("Hallo {0}!") }
+    if key == "date" { return .Some("Datum") }
+    if key == "weather" { return .Some("Wetter") }
+    if key == "host" { return .Some("Host") }
+    if key == "os" { return .Some("OS") }
+    if key == "kernel" { return .Some("Kernel") }
+    if key == "ram" { return .Some("RAM") }
+    if key == "disk" { return .Some("Festplatte") }
+    if key == "cpu" { return .Some("CPU") }
+    if key == "gpu" { return .Some("GPU") }
+    if key == "uptime" { return .Some("Betriebszeit") }
+    if key == "shell" { return .Some("Shell") }
+    if key == "packages" { return .Some("Pakete") }
+    if key == "wm" { return .Some("WM") }
+    if key == "de" { return .Some("DE") }
+    if key == "playing" { return .Some("Wiedergabe ") }
+    if key == "celsius" { return .Some("C") }
+    if key == "fahrenheit" { return .Some("F") }
+    if key == "unknown" { return .Some("Unbekannt") }
+    .None
+}
+
+/// Switches `l` to `code` when translations exist for it; whether it did.
+pub fn Locale.set_language(mut l: Locale, code: str) -> bool {
+    if code == l.code {
+        return true
+    }
+    if !is_supported(code) {
+        return false
+    }
+    l.code = code.clone()
+    true
+}
+
+/// The current language code.
+pub fn Locale.current_language(l: Locale) -> str { l.code.clone() }
+
+/// The translation in this language only, or `key` when it lacks one.
+pub fn Locale.get(l: Locale, key: str) -> str {
+    match lookup(l.code, key) {
+        .Some(v) => v,
+        .None => key.clone(),
+    }
+}
+
+/// The text for `key`, falling back to English and then to `key` itself.
+pub fn Locale.get_with_fallback(l: Locale, key: str) -> str { l.text(key) }
+
+/// Whether this language has a translation for `key`.
+pub fn Locale.has_key(l: Locale, key: str) -> bool {
+    match lookup(l.code, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Translates `key` with fallback, then fills `{}` in order and `{N}` from `args`.
+pub fn Locale.format(l: Locale, key: str, args: [str]) -> str fails { drac.Error } {
+    let template = l.text(key)
+    let out = std.text.with_capacity(template.len() + 16)
+    let n = template.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let next: u64 = 0
+    while i < n {
+        let c = template.byte(i)
+        if c == '{' {
+            if i + 1 < n && template.byte(i + 1) == '{' {
+                out.push(template[start..i])
+                out.push("{")
+                i += 2
+                start = i
+                continue
+            }
+            out.push(template[start..i])
+            let .Some(end) = find_byte_in(template, i + 1, n, '}') else {
+                fail drac.Error.new(.InvalidArgument, "Unclosed placeholder in '$key'")
+            }
+            let index: u64 = if end == i + 1 {
+                let auto = next
+                next += 1
+                auto
+            } else {
+                let digits = template[i + 1..end]
+                std.text.parse_u64(digits) catch {
+                    e => {
+                        let _ = e
+                        fail drac.Error.new(.InvalidArgument, "Invalid placeholder in '$key'")
+                    },
+                }
+            }
+            if index >= args.len() {
+                fail drac.Error.new(.InvalidArgument, "No argument $index for placeholder in '$key'")
+            }
+            out.push(args[index])
+            i = end + 1
+            start = i
+        } else if c == '}' {
+            if i + 1 < n && template.byte(i + 1) == '}' {
+                out.push(template[start..i])
+                out.push("}")
+                i += 2
+                start = i
+                continue
+            }
+            fail drac.Error.new(.InvalidArgument, "Unmatched '}' in '$key'")
+        } else {
+            i += 1
+        }
+    }
+    out.push(template[start..n])
+    out
+}
+
+/// One language's table, or none when it lacks `key`.
+priv fn lookup(code: str, key: str) -> Option<str> {
+    if code == "es" {
+        spanish_text(key)
+    } else if code == "fr" {
+        french_text(key)
+    } else if code == "de" {
+        german_text(key)
+    } else {
+        english_text(key)
+    }
+}
+
+/// The text for `key`, in English when this language lacks it, and `key` itself when both do.
+pub fn Locale.text(l: Locale, key: str) -> str {
+    let found = if l.code == "es" {
+        spanish_text(key)
+    } else if l.code == "fr" {
+        french_text(key)
+    } else if l.code == "de" {
+        german_text(key)
+    } else {
+        english_text(key)
+    }
+    match found {
+        .Some(v) => return v,
+        .None => {},
+    }
+    if l.code != "en" {
+        match english_text(key) {
+            .Some(v) => return v,
+            .None => {},
+        }
+    }
+    key.clone()
+}

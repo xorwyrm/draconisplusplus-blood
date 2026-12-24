@@ -1,0 +1,333 @@
+/// The C++ `glaze_http` example: a small system-information website on port 3722.
+namespace glaze_http
+
+priv const PORT: u16 = 3722
+priv const INDEX_FILE: str = "examples/glaze_http/web/index.mustache"
+priv const STYLE_FILE: str = "examples/glaze_http/web/style.css"
+priv const VERSION: str = "0.1.0"
+
+/// One row of the system-information table.
+priv struct SystemProperty {
+    name: str
+    value: str
+    error: str
+    has_error: bool
+}
+
+/// The C++ enum spelling of a failure category.
+priv fn code_name(code: drac.Code) -> str {
+    match code {
+        .ApiUnavailable => "ApiUnavailable",
+        .ConfigurationError => "ConfigurationError",
+        .CorruptedData => "CorruptedData",
+        .InternalError => "InternalError",
+        .InvalidArgument => "InvalidArgument",
+        .IoError => "IoError",
+        .NetworkError => "NetworkError",
+        .NotFound => "NotFound",
+        .NotSupported => "NotSupported",
+        .Other => "Other",
+        .OutOfMemory => "OutOfMemory",
+        .ParseError => "ParseError",
+        .PermissionDenied => "PermissionDenied",
+        .PermissionRequired => "PermissionRequired",
+        .PlatformSpecific => "PlatformSpecific",
+        .ResourceExhausted => "ResourceExhausted",
+        .Timeout => "Timeout",
+        .UnavailableFeature => "UnavailableFeature",
+    }
+}
+
+/// Reads a static asset; the error is the message the C++ example would report.
+priv fn read_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("File not found: $path"),
+    }
+    if !present {
+        return .Err("File not found: $path")
+    }
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to open file: $path"),
+        std.Malformed { .. } => .Err("Failed to open file: $path"),
+    }
+}
+
+priv fn prop_ok(name: str, value: str) -> SystemProperty {
+    SystemProperty { name: name.clone(), value: value.clone(), error: "", has_error: false }
+}
+
+priv fn prop_err(name: str, err: drac.Error) -> SystemProperty {
+    SystemProperty { name: name.clone(), value: "", error: "${err.message} (${code_name(err.code)})", has_error: true }
+}
+
+/// A string readout; a missing feature is left out of the table, as the C++ example does.
+priv fn add_text(mut props: Vec<SystemProperty>, name: str, res: Result<str, drac.Error>) {
+    match res {
+        .Ok(v) => props.push(prop_ok(name, v)),
+        .Err(e) => if !(e.code is .NotSupported) { props.push(prop_err(name, e)) },
+    }
+}
+
+/// A byte-usage readout, shown as `used / total` in GiB.
+priv fn add_usage(mut props: Vec<SystemProperty>, name: str, res: Result<drac.Usage, drac.Error>) {
+    match res {
+        .Ok(u) => {
+            let used = drac.fmt.gib(u.used)
+            let total = drac.fmt.gib(u.total)
+            props.push(prop_ok(name, "$used / $total"))
+        },
+        .Err(e) => props.push(prop_err(name, e)),
+    }
+}
+
+/// Every property the C++ handler asks for, in order.
+priv fn collect_properties(mut cache: drac.cache.Cache) -> Vec<SystemProperty> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, drac.libc.Sys } {
+    let props = Vec.new<SystemProperty>()
+
+    match (try drac.system.get_operating_system(mut cache)) {
+        .Ok(os) => props.push(prop_ok("OS", os.full_name())),
+        .Err(e) => props.push(prop_err("OS", e)),
+    }
+    add_text(mut props, "Kernel Version", try drac.system.get_kernel_version(mut cache))
+    add_text(mut props, "Host", try drac.system.get_host(mut cache))
+    add_text(mut props, "Shell", try drac.system.get_shell(mut cache))
+    add_text(mut props, "Desktop Environment", try drac.system.get_desktop_environment(mut cache))
+    add_text(mut props, "Window Manager", try drac.system.get_window_manager(mut cache))
+    add_text(mut props, "CPU Model", try drac.system.get_cpu_model(mut cache))
+    add_text(mut props, "GPU Model", try drac.system.get_gpu_model(mut cache))
+    add_usage(mut props, "Memory", try drac.system.get_mem_info(mut cache))
+    add_usage(mut props, "Disk Usage", try drac.system.get_disk_usage(mut cache))
+
+    props
+}
+
+/// The text between the next `{{` and `}}` at `from`; `None` when there is no tag.
+priv fn next_tag(s: str, from: u64) -> Option<(u64, u64, str)> {
+    let open = match std.text.find_sub_in(s, from, s.len(), "{{") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let close = match std.text.find_sub_in(s, open + 2, s.len(), "}}") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((open, close, s[open + 2..close].trim()))
+}
+
+/// Finds the closing tag of section `name` from `from`.
+priv fn section_end(s: str, from: u64, name: str) -> Option<u64> {
+    let closing = "{{/$name}}"
+    std.text.find_sub_in(s, from, s.len(), closing)
+}
+
+/// Renders one property row's template: sections on `hasError` and the three fields.
+priv fn render_property(mut out: str, template: str, prop: SystemProperty) -> Result<(), str> {
+    let at: u64 = 0
+    loop {
+        if at >= template.len() {
+            break
+        }
+        let (open, close, tag) = match next_tag(template, at) {
+            .Some(v) => v,
+            .None => {
+                out.push(template[at..template.len()])
+                break
+            },
+        }
+        out.push(template[at..open])
+        at = close + 2
+
+        if tag == "^hasError" || tag == "#hasError" {
+            let show = if tag == "^hasError" { !prop.has_error } else { prop.has_error }
+            let end = match section_end(template, at, "hasError") {
+                .Some(v) => v,
+                .None => return .Err("Closing tag not found for section"),
+            }
+            if show {
+                match render_property(mut out, template[at..end], prop) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+            at = end + "{{/hasError}}".len()
+        } else if tag == "name" {
+            out.push(prop.name)
+        } else if tag == "value" {
+            out.push(prop.value)
+        } else if tag == "error" {
+            out.push(prop.error)
+        } else {
+            return .Err("Unknown template key: $tag")
+        }
+    }
+    .Ok(())
+}
+
+/// Renders `index.mustache` for `props`: a `properties` list section and `version`.
+priv fn render_index(template: str, props: [SystemProperty], version: str) -> Result<str, str> {
+    let out = std.text.with_capacity(template.len() + props.len() * 256 + version.len())
+    let at: u64 = 0
+    loop {
+        if at >= template.len() {
+            break
+        }
+        let (open, close, tag) = match next_tag(template, at) {
+            .Some(v) => v,
+            .None => {
+                out.push(template[at..template.len()])
+                break
+            },
+        }
+        out.push(template[at..open])
+        at = close + 2
+
+        if tag == "#properties" {
+            let end = match section_end(template, at, "properties") {
+                .Some(v) => v,
+                .None => return .Err("Closing tag not found for section"),
+            }
+            let inner = template[at..end]
+            for prop in props {
+                match render_property(mut out, inner, prop) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+            at = end + "{{/properties}}".len()
+        } else if tag == "version" {
+            out.push(version)
+        } else {
+            return .Err("Unknown template key: $tag")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn html_response(move body: str) -> http.Response {
+    http.Response.text(200, move body)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        .with_header("Pragma", "no-cache")
+        .with_header("Expires", "0")
+}
+
+/// The cache shared by request handlers.
+priv fn new_cache() -> std.sync.Shared<std.sync.Mutex<drac.cache.Cache>> needs { std.sys.Env } {
+    std.sync.Shared.new_mutex<drac.cache.Cache>(drac.cache.Cache.open(false))
+}
+
+/// The example application: `GET /style.css` and `GET /`.
+priv layer GlazeHttp: http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, drac.libc.Sys, std.Log } {
+    let html: Result<str, str> = read_file(INDEX_FILE)
+    let stylesheet: Result<str, str> = read_file(STYLE_FILE)
+    let cache: std.sync.Shared<std.sync.Mutex<drac.cache.Cache>> = new_cache()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/style.css", 0)?
+        b.add(.Get, "/", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match req.route_id() {
+            0 => {
+                std.Log.log(.Info, "main", "Handling request for style.css")
+                match stylesheet {
+                    .Ok(css) => {
+                        http.Response.text(200, css.clone())
+                            .with_content_type("text/css; charset=utf-8")
+                            .with_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                            .with_header("Pragma", "no-cache")
+                            .with_header("Expires", "0")
+                    },
+                    .Err(message) => {
+                        std.Log.log(.Error, "main", "Failed to serve style.css: $message")
+                        http.Response.text(500, "Internal Server Error: Could not load stylesheet.")
+                    },
+                }
+            },
+            _ => {
+                std.Log.log(.Info, "main", "Handling request")
+                match html {
+                    .Err(message) => {
+                        std.Log.log(.Error, "main", "Failed to read HTML template: $message")
+                        http.Response.text(500, "Internal Server Error: Template file not found.")
+                    },
+                    .Ok(template) => {
+                        let props = std.sync.Shared.with_mutex<drac.cache.Cache, Vec<SystemProperty>>(cache, { mut c => collect_properties(mut c) })
+                        match render_index(template, props, VERSION) {
+                            .Ok(body) => html_response(move body),
+                            .Err(message) => {
+                                std.Log.log(.Error, "main", "Failed to render stencil template: $message")
+                                http.Response.text(500, "Internal Server Error: Template rendering failed.")
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Serves until SIGINT or SIGTERM; the exit status.
+priv fn run() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.Log, http.App } {
+    let listener = try {
+        http.listen(PORT)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.log(.Error, "main", "Failed to bind port $PORT: ${kind.message()}")
+            return 1
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let signals = try {
+        std.sys.Signals.open([.Int, .Term])?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.log(.Error, "main", "Failed to watch signals: ${kind.message()}")
+            return 1
+        },
+    }
+    defer signals.close() ?? ()
+
+    std.Log.log(.Info, "main", "Server started at http://localhost:$PORT. Press Ctrl+C to exit.")
+    let served = try {
+        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(50) }, { _ms =>
+            let sig = std.sys.Signals.try_recv(signals) catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match sig {
+                .Some(s) => {
+                    std.Log.log(.Info, "main", "\nShutdown signal (${s.number()}) received. Stopping server...")
+                    .Stop
+                },
+                .None => .Continue,
+            }
+        })?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.log(.Error, "main", "Server error: ${kind.message()}")
+            false
+        },
+        _ => {
+            std.Log.log(.Error, "main", "Failed to register routes")
+            false
+        },
+    }
+    std.Log.log(.Info, "main", "Server stopped. Exiting.")
+    if served { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, drac.log.Terminal(.Info), GlazeHttp } {
+        run()
+    }
+}

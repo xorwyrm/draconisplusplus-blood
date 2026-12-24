@@ -1,0 +1,197 @@
+/// Which local container runtimes the provider queries, read from its TOML config.
+namespace container_info
+
+priv struct ContainerInfoConfig {
+    backends: Vec<str> = []
+}
+
+priv fn normalize_backend(backend: str) -> str {
+    let lower = std.text.ascii_lower_str(backend)
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        let skip = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 || b == '_' || b == '-'
+        if !skip {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let normalized = out.into_str_lossy()
+    if normalized == "dockerengine" {
+        return "docker"
+    }
+    if normalized == "lxc" {
+        return "lxd"
+    }
+    if normalized == "wslc" || normalized == "wslcontainer" || normalized == "wslcontainers" {
+        return "wsl"
+    }
+    normalized
+}
+
+priv fn default_backends() -> Vec<str> {
+    let backends = Vec.with_capacity(4)
+    backends.push("docker")
+    backends.push("podman")
+    backends.push("lxd")
+    backends.push("wsl")
+    backends
+}
+
+/// `ParseConfig`: normalize the configured names, keep the recognized ones in order, and treat
+/// `all` (or no list) as every backend.
+priv fn parse_config(raw: Vec<str>) -> Vec<str> {
+    let backends = if raw.len() == 0 { default_backends() } else { raw }
+    let normalized = Vec.new<str>()
+    for backend in backends {
+        let value = normalize_backend(backend)
+        if value == "all" {
+            return default_backends()
+        }
+        if value == "docker" || value == "podman" || value == "lxd" || value == "wsl" {
+            if !normalized.contains(value) {
+                normalized.push(value)
+            }
+        }
+    }
+    normalized
+}
+
+priv fn backend_enabled(config: ContainerInfoConfig, backend: str) -> bool {
+    let normalized = normalize_backend(backend)
+    for configured in config.backends {
+        if normalize_backend(configured) == normalized {
+            return true
+        }
+    }
+    false
+}
+
+priv fn toml_error_text(e: toml.Error) -> str {
+    let out = std.text.with_capacity(64)
+    std.text.push_u64(mut out, e.line)
+    std.text.push_byte(mut out, ':')
+    std.text.push_u64(mut out, e.col)
+    std.text.push(mut out, ": ")
+    std.text.push(mut out, e.msg)
+    out
+}
+
+priv fn backends_from_table(entries: Vec<toml.Entry>) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == "backends" {
+            if entries[i].value is toml.Value.Array { items } {
+                let j: u64 = 0
+                while j < items.len() {
+                    if items[j] is toml.Value.Str { v: s } {
+                        out.push(s.clone())
+                    } else {
+                        return .Err("invalid field type")
+                    }
+                    j += 1
+                }
+            } else {
+                return .Err("invalid field type")
+            }
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn backends_from_plugins_table(entries: Vec<toml.Entry>) -> Result<Vec<str>, str> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == "container_info" {
+            if entries[i].value is toml.Value.Table { entries: ce } {
+                return backends_from_table(ce)
+            }
+            return .Err("invalid field type")
+        }
+        i += 1
+    }
+    .Ok(Vec.new<str>())
+}
+
+priv fn backends_from_main_table(entries: Vec<toml.Entry>) -> Result<Vec<str>, str> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == "plugins" {
+            if entries[i].value is toml.Value.Table { entries: pe } {
+                return backends_from_plugins_table(pe)
+            }
+            return .Err("invalid field type")
+        }
+        i += 1
+    }
+    .Ok(Vec.new<str>())
+}
+
+priv fn parse_toml_backends(text: str) -> Result<Vec<str>, str> {
+    let root = match (try toml.parse(text)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(toml_error_text(e)),
+    }
+    if root is toml.Value.Table { entries } {
+        return backends_from_table(entries)
+    }
+    .Err("expected table")
+}
+
+priv fn parse_main_toml_backends(text: str) -> Result<Vec<str>, str> {
+    let root = match (try toml.parse(text)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(toml_error_text(e)),
+    }
+    if root is toml.Value.Table { entries } {
+        return backends_from_main_table(entries)
+    }
+    .Err("expected table")
+}
+
+priv fn load_config_from_toml(text: str) -> ContainerInfoConfig fails { drac.Error } {
+    let raw = match parse_toml_backends(text) {
+        .Ok(v) => v,
+        .Err(detail) => fail drac.Error.new(.ParseError, "Failed to parse container_info config: $detail"),
+    }
+    ContainerInfoConfig { backends: parse_config(raw) }
+}
+
+priv fn read_config_text(path: str) -> str needs { std.sys.Fs } fails { drac.Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail drac.Error.new(.IoError, "Failed to read $path"),
+        std.Malformed { .. } => fail drac.Error.new(.ParseError, "Failed to parse ${path}: invalid UTF-8"),
+    }
+}
+
+priv fn load_config_from_filesystem(config_dir: str) -> ContainerInfoConfig needs { std.sys.Fs } fails { drac.Error } {
+    let plugin_path = std.path.join(config_dir, "container_info.toml")
+    let plugin_exists = std.sys.Fs.exists(plugin_path) catch { std.sys.IoError { .. } => false }
+    if plugin_exists {
+        let text = read_config_text(plugin_path)?
+        let raw = match parse_toml_backends(text) {
+            .Ok(v) => v,
+            .Err(detail) => fail drac.Error.new(.ParseError, "Failed to parse ${plugin_path}: $detail"),
+        }
+        return ContainerInfoConfig { backends: parse_config(raw) }
+    }
+    let parent = std.path.parent(config_dir) catch {
+        std.NotFound { .. } => {
+            if config_dir == "/" { "/" } else { "" }
+        },
+    }
+    let main_path = std.path.join(parent, "config.toml")
+    let main_exists = std.sys.Fs.exists(main_path) catch { std.sys.IoError { .. } => false }
+    if main_exists {
+        let text = read_config_text(main_path)?
+        let raw = match parse_main_toml_backends(text) {
+            .Ok(v) => v,
+            .Err(detail) => fail drac.Error.new(.ParseError, "Failed to parse ${main_path}: $detail"),
+        }
+        return ContainerInfoConfig { backends: parse_config(raw) }
+    }
+    ContainerInfoConfig { backends: default_backends() }
+}

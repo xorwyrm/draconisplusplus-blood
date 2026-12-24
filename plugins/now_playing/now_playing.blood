@@ -1,0 +1,153 @@
+/// The `now_playing` info provider.
+namespace now_playing
+
+pub fn metadata() -> drac.PluginMeta {
+    drac.PluginMeta {
+        id: "now_playing",
+        name: "Now Playing",
+        version: "1.0.0",
+        author: "Draconis++ Team",
+        description: if std.os.windows() { "Provides currently playing media information via Windows NPSM" } else if std.os.macos() { "Provides currently playing media information via macOS MediaRemote" } else { "Provides currently playing media information via MPRIS/DBus" },
+        kind: .InfoProvider,
+        needs_network: false,
+        needs_filesystem: false,
+        needs_admin: false,
+        needs_caching: true,
+        fields: ["album", "artist", "player", "title"],
+    }
+}
+
+priv const ICON: str = " 󰝚  "
+
+/// Control characters as spaces: a web page picks these texts, and the terminal would obey them.
+priv fn printable(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            out.push_byte(' ')
+        } else if b == 0xC2 && i + 1 < s.len() && s.byte(i + 1) < 0xA0 {
+            out.push_byte(' ')
+            i += 1
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub struct Plugin {
+    enabled: bool = true
+    ready: bool = false
+    /// The bus, asked by `begin_collect`, or why it couldn't be.
+    pending: Option<Result<now_playing.dbus.Asked, drac.Error>> = .None
+    /// The request `begin_collect` made on macOS and Windows, or 0.
+    request: u64 = 0
+    fields: Vec<drac.FieldEntry> = []
+    value: Option<str> = .None
+    error: Option<str> = .None
+}
+
+pub fn Plugin.create() -> Plugin { Plugin {} }
+pub fn Plugin.set_config(mut p: Plugin, toml: str) fails { drac.Error } { p.enabled = drac.plugin.enabled(toml) }
+pub fn Plugin.initialize(mut p: Plugin, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) fails { drac.Error } { p.ready = true }
+
+pub fn Plugin.shutdown(mut p: Plugin) { p.ready = false }
+pub fn Plugin.is_ready(p: Plugin) -> bool { p.ready }
+pub fn Plugin.is_enabled(p: Plugin) -> bool { p.enabled }
+pub fn Plugin.provider_id(p: Plugin) -> str { "now_playing" }
+pub fn Plugin.display_icon(p: Plugin) -> str { ICON }
+pub fn Plugin.display_label(p: Plugin) -> str { "Playing" }
+pub fn Plugin.last_error(p: Plugin) -> Option<str> { p.error.clone() }
+pub fn Plugin.fields(p: Plugin) -> Vec<drac.FieldEntry> { p.fields.clone() }
+
+pub fn Plugin.display_value(p: Plugin) -> str fails { drac.Error } {
+    if p.value is .Some(text) { return text.clone() }
+    fail drac.Error.new(.NotFound, p.error.clone() ?? "No media currently playing")
+}
+
+/// Asks the session bus or the system what is playing, and returns before the answer.
+pub fn Plugin.begin_collect(mut p: Plugin) needs { std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } {
+    if std.os.target() is .MacOs | .Windows {
+        p.request = drac.libc.Sys.now_playing_start()
+        return
+    }
+    p.pending = .Some(try { now_playing.dbus.start()?.suspend() })
+}
+
+/// Fetches from MediaRemote or Windows' media sessions; every failure leaves `fields` unset for the manager to record.
+priv fn collect_native(mut p: Plugin) needs { drac.libc.Sys } fails { drac.Error } {
+    let title_buf: [u8; 4096] = [0; 4096]
+    let artist_buf: [u8; 4096] = [0; 4096]
+    let album_buf: [u8; 4096] = [0; 4096]
+    let present = drac.native.U8 { v: 0 }
+    let err_buf: [u8; 256] = [0; 256]
+    if p.request == 0 { p.request = drac.libc.Sys.now_playing_start() }
+    let request = p.request
+    p.request = 0
+    let status = drac.libc.Sys.now_playing(request, mut title_buf, mut artist_buf, mut album_buf, mut present, mut err_buf)
+    if status != 0 {
+        let message = drac.native.text_of(err_buf)
+        if status == 1 { fail drac.Error.new(.NotFound, message) }
+        if status == 2 { fail drac.Error.new(.Timeout, message) }
+        fail drac.Error.new(.ApiUnavailable, message)
+    }
+    let flags = present.v
+    let fields = Vec.with_capacity(3)
+    if (flags & 4) != 0 {
+        fields.push(drac.FieldEntry { key: "album", value: .Text(printable(drac.native.text_of(album_buf))) })
+    }
+    if (flags & 2) != 0 {
+        fields.push(drac.FieldEntry { key: "artist", value: .Text(printable(drac.native.text_of(artist_buf))) })
+    }
+    if (flags & 1) != 0 {
+        fields.push(drac.FieldEntry { key: "title", value: .Text(printable(drac.native.text_of(title_buf))) })
+    }
+    p.fields = fields
+    p.value = .None
+    p.error = if (flags & 1) != 0 { .None } else { .Some("No media currently playing") }
+    if (flags & 1) != 0 {
+        let title = printable(drac.native.text_of(title_buf))
+        if (flags & 2) != 0 {
+            p.value = .Some("${printable(drac.native.text_of(artist_buf))} - $title")
+        } else {
+            p.value = .Some(title)
+        }
+    }
+}
+
+pub fn Plugin.collect_data(mut p: Plugin, mut cache: drac.cache.Cache) needs { std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return collect_native(mut p)? }
+    if p.pending is .None { p.begin_collect() }
+    let pending = std.Option.take(mut p.pending)
+    if pending is .Some(.Err(e)) { fail e.clone() }
+    let .Some(.Ok(asked)) = pending else { return }
+    let data = now_playing.dbus.finish(asked.resume())?
+    let fields = Vec.with_capacity(4)
+    if data.album is .Some(album) {
+        fields.push(drac.FieldEntry { key: "album", value: .Text(printable(album)) })
+    }
+    if data.artist is .Some(artist) {
+        fields.push(drac.FieldEntry { key: "artist", value: .Text(printable(artist)) })
+    }
+    if data.player_name is .Some(player) {
+        fields.push(drac.FieldEntry { key: "player", value: .Text(printable(player)) })
+    }
+    if data.title is .Some(title) {
+        fields.push(drac.FieldEntry { key: "title", value: .Text(printable(title)) })
+    }
+    p.fields = fields
+    p.value = .None
+    p.error = .None
+    if data.title is .Some(title) {
+        if data.artist is .Some(artist) {
+            p.value = .Some("${printable(artist)} - ${printable(title)}")
+        } else {
+            p.value = .Some(printable(title))
+        }
+    } else {
+        p.error = .Some("No media currently playing")
+    }
+}

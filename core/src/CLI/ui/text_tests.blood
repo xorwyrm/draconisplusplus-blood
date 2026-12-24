@@ -1,0 +1,63 @@
+namespace draconis.ui.text_tests
+
+test "Visual width ignores ANSI escape sequences" {
+    assert draconis.ui.text.width("plain") == 5
+    assert draconis.ui.text.width("\x1b[38;5;6mplain\x1b[0m") == 5
+    assert draconis.ui.text.width("") == 0
+}
+
+test "Emoji in a wrapped title occupy terminal cells, not code points" {
+    assert draconis.ui.text.width("\u{2744}") == 1
+    assert draconis.ui.text.width("\u{1FA75}\u{2744}\u{FE0F}") == 4
+    assert draconis.ui.text.width("e\u{0301}") == 1
+    assert draconis.ui.text.width("\u{1F469}\u{200D}\u{1F4BB}") == 2
+
+    let lines = draconis.ui.text.wrap("YONNAS WINTER WONDERLAND\u{1FA75}\u{2744}\u{FE0F}", 27)
+    assert lines.len() == 2
+    assert lines[0] == "YONNAS WINTER"
+    assert lines[1] == "WONDERLAND\u{1FA75}\u{2744}\u{FE0F}"
+}
+
+test "Hard breaks and ellipses preserve whole graphemes" {
+    let a = draconis.ui.text.wrap("a\u{2744}\u{FE0F}b", 2)
+    assert a.len() == 3
+    assert a[0] == "a"
+    assert a[1] == "\u{2744}\u{FE0F}"
+    assert a[2] == "b"
+
+    let b = draconis.ui.text.wrap("\u{1FA75}", 1)
+    assert b.len() == 1
+    assert b[0] == "…"
+
+    assert draconis.ui.text.truncate("a\u{2744}\u{FE0F}bc", 3) == "a…"
+    assert draconis.ui.text.truncate("e\u{0301}bc", 2) == "e\u{0301}…"
+}
+
+test "Truncation fits the requested width and marks the cut" {
+    assert draconis.ui.text.truncate("short", 10) == "short"
+
+    let cut = draconis.ui.text.truncate("a rather long value", 8)
+    assert draconis.ui.text.width(cut) <= 8
+    assert cut.contains("…")
+
+    let styled_cut = draconis.ui.text.truncate("\x1b[38;5;6mlong enough to cut\x1b[0m", 6)
+    assert draconis.ui.text.width(styled_cut) <= 6
+    assert styled_cut.ends_with("\x1b[0m")
+}
+
+test "Word wrapping never exceeds the wrap width" {
+    let widths: Vec<u64> = [4, 7, 12, 40]
+    for w in widths {
+        for line in draconis.ui.text.wrap("NVIDIA GeForce RTX 3050 Laptop GPU", w) {
+            assert draconis.ui.text.width(line) <= w
+        }
+    }
+}
+
+test "Tokens longer than the line are broken instead of overflowing" {
+    let wrapped = draconis.ui.text.wrap("supercalifragilisticexpialidocious", 8)
+    assert wrapped.len() > 1
+    for line in wrapped {
+        assert draconis.ui.text.width(line) <= 8
+    }
+}

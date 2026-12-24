@@ -1,0 +1,37 @@
+[package]
+name = "draconis"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform system information library"
+license = "MIT"
+repository = "https://github.com/xorwyrm/draconisplusplus"
+keywords = ["system", "info", "hardware", "cross-platform"]
+categories = ["os", "hardware-support", "api-bindings"]
+
+# Build configuration:
+# - DRACONIS_INCLUDE_DIR: directory holding draconis_c.h - default: <repo>/c-api/include
+# - DRACONIS_LIB_DIR: directory holding libdraconis_c - default: <repo>/out/lib
+#
+# The runtime loader must find libdraconis_c when the application runs, for
+# example with LD_LIBRARY_PATH pointing at DRACONIS_LIB_DIR.
+
+[dependencies]
+thiserror = "1.0"
+
+[build-dependencies]
+bindgen = "0.72.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Console",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Registry",
+] }
+
+[dev-dependencies]
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]

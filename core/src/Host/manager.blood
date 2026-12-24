@@ -1,0 +1,339 @@
+/// Finds, loads and runs plugins: those compiled in, and shared libraries found at run time.
+///
+/// Called from one thread. The library (`drac`) can't hold this, because plugins depend on the library
+/// and this depends on the plugins.
+namespace drac.host
+
+pub struct Options {
+    /// Without it, no plugin directory is searched and nothing is loaded by itself.
+    pub enabled: bool = true
+    pub auto_load: Vec<str> = []
+    /// Each plugin's `[plugins.<name>]` table, as its own TOML document.
+    pub settings: Vec<drac.Pair> = []
+    /// This program refreshes a plugin when run with `--refresh-plugin NAME`.
+    pub offers_refresh: bool = false
+    /// The plugin this process was started to refresh.
+    pub refresh_plugin: Option<str> = .None
+}
+
+priv struct Loaded {
+    name: str
+    meta: drac.PluginMeta
+    /// Where in `libraries` it is; compiled in otherwise.
+    library: Option<u64>
+}
+
+pub struct Manager {
+    /// The plugins compiled in, whether loaded or not.
+    pub statics: StaticPlugins
+    priv options: Options
+    priv context: Option<drac.plugin.Context>
+    priv search_paths: Vec<str>
+    /// The shared libraries found: name and path, by name.
+    priv discovered: Vec<drac.Pair>
+    priv libraries: Vec<Library>
+    priv loaded: Vec<Loaded>
+    priv initialized: bool
+}
+
+pub fn Manager.new(move options: Options) -> Manager {
+    Manager {
+        statics: StaticPlugins.create(), options, context: .None, search_paths: [], discovered: [],
+        libraries: [], loaded: [], initialized: false,
+    }
+}
+
+/// Where plugins are looked for: `DRAC_PLUGIN_PATH`, then the usual directories.
+pub fn default_search_paths() -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("DRAC_PLUGIN_PATH") is .Some(value) {
+        for path in value.split(if std.os.target() is .Windows { ";" } else { ":" }) {
+            if !path.is_empty() && !paths.contains(path) { paths.push(path.clone()) }
+        }
+    }
+    if std.os.target() is .Windows {
+        for name in ["LOCALAPPDATA", "APPDATA"] {
+            if std.sys.Env.var(name) is .Some(dir) { paths.push("$dir/draconis++/plugins") }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(dir) { paths.push("$dir/.config/draconis++/plugins") }
+        paths.push("./plugins")
+        return paths
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    for path in ["/usr/local/lib/draconis++/plugins", "/usr/lib/draconis++/plugins", "$home/.local/lib/draconis++/plugins", "./plugins"] {
+        if !paths.contains(path) { paths.push(path.clone()) }
+    }
+    paths
+}
+
+/// Finds the plugins and loads those in `auto_load`.
+pub fn Manager.initialize(mut m: Manager, mut cache: drac.cache.Cache) needs { drac.Rt } fails { drac.Error } {
+    if m.initialized { return }
+    if m.options.enabled && Library.supported() {
+        for path in default_search_paths() { m.add_search_path(path) }
+        m.scan()?
+    }
+    m.initialized = true
+    if !m.options.enabled { return }
+    for name in m.options.auto_load.clone() {
+        m.load(name, mut cache) catch {
+            e => std.Log.log(.Warn, "initialize", "Failed to auto-load '$name': ${e.message}")
+        }
+    }
+}
+
+/// Unloads everything and forgets what was found.
+pub fn Manager.shutdown(mut m: Manager) needs { drac.Rt } {
+    for plugin in m.loaded {
+        if plugin.library is .None { m.statics.shutdown(plugin.name) }
+    }
+    m.loaded = []
+    for library in mut m.libraries { library.close() }
+    m.libraries = []
+    m.discovered = []
+    m.initialized = false
+}
+
+pub fn Manager.add_search_path(mut m: Manager, path: str) {
+    if !m.search_paths.contains(path) { m.search_paths.push(path.clone()) }
+}
+
+pub fn Manager.search_paths(m: Manager) -> Vec<str> { m.search_paths.clone() }
+
+/// Looks through the search paths again. The first library of a name wins.
+pub fn Manager.scan(mut m: Manager) needs { std.sys.Fs } fails { drac.Error } {
+    let found: Vec<drac.Pair> = []
+    for path in m.search_paths {
+        let entries = std.sys.Fs.list(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue }
+                if kind is .NotDir { fail drac.Error.new(.IoError, "Plugin search path is not a directory: $path") }
+                fail drac.Error.new(.IoError, "Cannot inspect plugin directory '$path': ${kind.message()}")
+            }
+        }
+        for entry in entries {
+            if !entry.name.ends_with(LIBRARY_EXTENSION) || entry.name.len() == LIBRARY_EXTENSION.len() { continue }
+            let candidate = std.path.join(path, entry.name)
+            let regular = match entry.kind {
+                .File => true,
+                .Symlink => is_regular_file(candidate)?,
+                _ => false,
+            }
+            if !regular { continue }
+            let name: str = entry.name[0..entry.name.len() - LIBRARY_EXTENSION.len()].clone()
+            let known = for pair in found { if pair.key == name { break true } } else { false }
+            if !known { found.push(drac.Pair { key: name, value: candidate.clone() }) }
+        }
+    }
+    found.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    m.discovered = found
+}
+
+/// Every plugin that could be loaded, by name. One that is compiled in hides a library of its name.
+pub fn Manager.list_discovered(m: Manager) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(STATIC_PLUGINS.len() + m.discovered.len())
+    for name in STATIC_PLUGINS { names.push(name.clone()) }
+    for pair in m.discovered {
+        if !is_static(pair.key) { names.push(pair.key.clone()) }
+    }
+    if m.discovered.len() > 0 { names.sort_by { a, b => std.text.cmp(a, b) } }
+    names
+}
+
+priv fn Manager.index(m: Manager, name: str) -> Option<u64> {
+    for i in 0..m.loaded.len() {
+        if m.loaded[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Manager.is_loaded(m: Manager, name: str) -> bool { m.index(name) is .Some(_) }
+
+/// What `name` says of itself, loading its library for a moment when it isn't loaded.
+pub fn Manager.metadata(m: Manager, name: str) -> drac.PluginMeta needs { drac.Rt } fails { drac.Error } {
+    if m.index(name) is .Some(i) { return m.loaded[i].meta.clone() }
+    if static_metadata(name) is .Some(meta) { return meta }
+    let library = Library.open(name, m.library_path(name)?)?
+    let meta = library.metadata()
+    library.close()
+    meta
+}
+
+priv fn Manager.library_path(m: Manager, name: str) -> str fails { drac.Error } {
+    for pair in m.discovered {
+        if pair.key == name { return pair.value.clone() }
+    }
+    fail drac.Error.new(.NotFound, "Plugin '$name' not found")
+}
+
+priv fn Manager.context_for(mut m: Manager, name: str) -> drac.plugin.Context needs { std.sys.Env, std.sys.Process, std.Log } {
+    if m.context is .None {
+        let context = drac.plugin.Context.standard()
+        m.context = .Some(context)
+    }
+    let context = m.context.clone() ?? drac.plugin.Context.standard()
+    context.refreshing = m.options.refresh_plugin is .Some(refreshed) && refreshed == name
+    // The process started to refresh one plugin must not start refreshing others.
+    context.offers_refresh = m.options.offers_refresh && m.options.refresh_plugin is .None
+    if !is_static(name) {
+        context.copy_log_level()
+        if context.offers_refresh {
+            context.refresh_program = try { .Some(drac.split.full_path()?) } catch { std.sys.IoError { .. } => .None }
+        }
+    }
+    context
+}
+
+/// Loads `name` and gets it ready. Loading a loaded plugin does nothing.
+pub fn Manager.load(mut m: Manager, name: str, mut cache: drac.cache.Cache) needs { drac.Rt } fails { drac.Error } {
+    if m.is_loaded(name) { return }
+    let settings = ""
+    for table in m.options.settings {
+        if table.key == name { settings = table.value.clone() }
+    }
+    let context = m.context_for(name)
+    if static_metadata(name) is .Some(meta) {
+        if !settings.is_empty() {
+            m.statics.set_config(name, settings) catch {
+                e => std.Log.log(.Warn, "loadPlugin", "Plugin '$name' rejected its configuration: ${e.message}")
+            }
+        }
+        if meta.needs_filesystem { ensure_plugin_dirs(context)? }
+        m.statics.initialize(name, context, mut cache)?
+        if !m.statics.is_ready(name) {
+            m.statics.shutdown(name)
+            fail drac.Error.new(.ApiUnavailable, "Plugin initialized but is not ready")
+        }
+        m.loaded.push(Loaded { name: name.clone(), meta, library: .None })
+        return
+    }
+    let library = Library.open(name, m.library_path(name)?)?
+    if !settings.is_empty() {
+        library.set_config(settings) catch {
+            e => std.Log.log(.Warn, "loadPlugin", "Plugin '$name' rejected its configuration: ${e.message}")
+        }
+    }
+    let prepared: Result<(), drac.Error> = try { ensure_plugin_dirs(context)? }
+    if prepared is .Err(e) {
+        library.close()
+        fail e.clone()
+    }
+    let ready: Result<(), drac.Error> = try library.start(context, cache.ignore)
+    if ready is .Err(e) {
+        library.close()
+        fail e.clone()
+    }
+    m.loaded.push(Loaded { name: name.clone(), meta: library.metadata(), library: .Some(m.libraries.len()) })
+    m.libraries.push(library)
+}
+
+/// Loads every plugin of `kind`; for an info provider, those whose provider id `wanted` accepts.
+pub fn Manager.load_of_type(mut m: Manager, kind: drac.PluginType, mut cache: drac.cache.Cache, wanted: str -> bool) needs { drac.Rt } {
+    for name in m.list_discovered() {
+        if m.is_loaded(name) { continue }
+        let result: Result<(), drac.Error> = try {
+            // A library says what it is only once it's open.
+            let (is_kind, id) = if static_metadata(name) is .Some(meta) {
+                (meta.kind == kind, m.statics.provider_id(name))
+            } else {
+                let library = Library.open(name, m.library_path(name)?)?
+                let answer = (library.metadata().kind == kind, library.provider_id())
+                library.close()
+                answer
+            }
+            if is_kind && (kind is .OutputFormat || wanted(id)) { m.load(name, mut cache)? }
+        }
+        if result is .Err(e) && std.Log.enabled(.Debug, "loadPluginsOfType") {
+            std.Log.log(.Debug, "loadPluginsOfType", "Failed to load '$name': ${e.message}")
+        }
+    }
+}
+
+pub fn Manager.unload(mut m: Manager, name: str) needs { drac.Rt } fails { drac.Error } {
+    let .Some(i) = m.index(name) else { fail drac.Error.new(.NotFound, "Plugin '$name' is not loaded") }
+    if m.loaded[i].library is .Some(at) { m.libraries[at].close() } else { m.statics.shutdown(name) }
+    let _ = m.loaded.remove(i) ?? return
+}
+
+/// The loaded plugins, by name.
+pub fn Manager.list_loaded(m: Manager) -> Vec<drac.PluginMeta> {
+    let metas: Vec<drac.PluginMeta> = Vec.with_capacity(m.loaded.len())
+    for plugin in m.loaded { metas.push(plugin.meta.clone()) }
+    metas.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    metas
+}
+
+/// Lets the loaded providers that can start before the core readouts do so.
+pub fn Manager.begin_collect(mut m: Manager, wanted: str -> bool) needs { drac.Rt } {
+    for plugin in m.loaded {
+        if plugin.library is .None && plugin.meta.kind is .InfoProvider && m.statics.is_enabled(plugin.name) && wanted(m.statics.provider_id(plugin.name)) {
+            m.statics.begin_collect(plugin.name)
+        }
+    }
+}
+
+/// What the loaded providers whose id `wanted` accepts report, by provider id, but for disabled ones.
+pub fn Manager.collect(mut m: Manager, mut cache: drac.cache.Cache, wanted: str -> bool) -> Vec<drac.Reading> needs { drac.Rt } {
+    let readings: Vec<drac.Reading> = []
+    for i in 0..m.loaded.len() {
+        let id = if m.loaded[i].library is .Some(at) { m.libraries[at].provider_id() } else { m.statics.provider_id(m.loaded[i].name) }
+        if !wanted(id) { continue }
+        if m.collect_at(i, mut cache) is .Some(reading) { readings.push(reading) }
+    }
+    readings.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    readings
+}
+
+/// What the loaded provider `name` reports, or `None` when it's disabled or no provider.
+pub fn Manager.collect_one(mut m: Manager, name: str, mut cache: drac.cache.Cache) -> Option<drac.Reading> needs { drac.Rt } {
+    let .Some(i) = m.index(name) else { return .None }
+    m.collect_at(i, mut cache)
+}
+
+priv fn Manager.collect_at(mut m: Manager, i: u64, mut cache: drac.cache.Cache) -> Option<drac.Reading> needs { drac.Rt } {
+    if !(m.loaded[i].meta.kind is .InfoProvider) { return .None }
+    if m.loaded[i].library is .Some(at) {
+        let collected = m.libraries[at].collect()
+        return match collected {
+            .Ok(reading) => reading,
+            .Err(failure) => .Some(failure.reading),
+        }
+    }
+    let name = m.loaded[i].name.clone()
+    if !m.statics.is_ready(name) || !m.statics.is_enabled(name) { return .None }
+    let reading = drac.Reading {
+        id: m.statics.provider_id(name),
+        icon: m.statics.display_icon(name),
+        label: m.statics.display_label(name),
+        fields: .None,
+        value: .None,
+        error: .None,
+    }
+    let collected: Result<(), drac.Error> = try m.statics.collect_data(name, mut cache)
+    if collected is .Err(e) {
+        reading.error = .Some(e.message.clone())
+    } else {
+        reading.fields = .Some(m.statics.fields(name))
+        let value: Result<str, drac.Error> = try m.statics.display_value(name)
+        match move value {
+            .Ok(text) => reading.value = .Some(text),
+            .Err(e) => reading.error = .Some(e.message.clone()),
+        }
+    }
+    if m.statics.last_error(name) is .Some(message) { reading.error = .Some(message) }
+    .Some(reading)
+}
+
+/// `data` and `readings` in the output format `format`, from the first plugin that has it.
+pub fn Manager.format(mut m: Manager, format: str, data: Vec<drac.Pair>, readings: Vec<drac.Reading>, mut cache: drac.cache.Cache) -> str needs { drac.Rt } fails { drac.Error } {
+    m.load_of_type(.OutputFormat, mut cache) { _id => true }
+    for i in 0..m.loaded.len() {
+        if !(m.loaded[i].meta.kind is .OutputFormat) { continue }
+        if m.loaded[i].library is .Some(at) {
+            if m.libraries[at].format_names().contains(format) { return m.libraries[at].format_output(format, data, readings)? }
+        } else if m.statics.format_names(m.loaded[i].name).contains(format) {
+            return m.statics.format_output(m.loaded[i].name, format, data, readings)?
+        }
+    }
+    fail drac.Error.new(.InvalidArgument, "No plugin found that provides '$format' output format.")
+}

@@ -1,0 +1,198 @@
+/// The C ABI types and error codes from `include/draconis_c.h`.
+namespace draconis_c
+
+pub const DRAC_ERROR_API_UNAVAILABLE: i32 = 0
+pub const DRAC_ERROR_CONFIGURATION_ERROR: i32 = 1
+pub const DRAC_ERROR_CORRUPTED_DATA: i32 = 2
+pub const DRAC_ERROR_INTERNAL_ERROR: i32 = 3
+pub const DRAC_ERROR_INVALID_ARGUMENT: i32 = 4
+pub const DRAC_ERROR_IO_ERROR: i32 = 5
+pub const DRAC_ERROR_NETWORK_ERROR: i32 = 6
+pub const DRAC_ERROR_NOT_FOUND: i32 = 7
+pub const DRAC_ERROR_NOT_SUPPORTED: i32 = 8
+pub const DRAC_ERROR_OTHER: i32 = 9
+pub const DRAC_ERROR_OUT_OF_MEMORY: i32 = 10
+pub const DRAC_ERROR_PARSE_ERROR: i32 = 11
+pub const DRAC_ERROR_PERMISSION_DENIED: i32 = 12
+pub const DRAC_ERROR_PERMISSION_REQUIRED: i32 = 13
+pub const DRAC_ERROR_PLATFORM_SPECIFIC: i32 = 14
+pub const DRAC_ERROR_RESOURCE_EXHAUSTED: i32 = 15
+pub const DRAC_ERROR_TIMEOUT: i32 = 16
+pub const DRAC_ERROR_UNAVAILABLE_FEATURE: i32 = 17
+pub const DRAC_SUCCESS: i32 = 255
+
+pub const DRAC_BATTERY_UNKNOWN: i32 = 0
+pub const DRAC_BATTERY_CHARGING: i32 = 1
+pub const DRAC_BATTERY_DISCHARGING: i32 = 2
+pub const DRAC_BATTERY_FULL: i32 = 3
+pub const DRAC_BATTERY_NOT_PRESENT: i32 = 4
+
+pub const DRAC_PLUGIN_FIELD_BOOL: i32 = 0
+pub const DRAC_PLUGIN_FIELD_I64: i32 = 1
+pub const DRAC_PLUGIN_FIELD_U64: i32 = 2
+pub const DRAC_PLUGIN_FIELD_F64: i32 = 3
+pub const DRAC_PLUGIN_FIELD_STRING: i32 = 4
+pub const DRAC_PLUGIN_FIELD_ARRAY: i32 = 5
+pub const DRAC_PLUGIN_FIELD_OBJECT: i32 = 6
+
+/// The C enum is an `int`; every readout error maps to its matching code.
+pub fn error_code(err: drac.Error) -> i32 {
+    err.code.index().to_i32()
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracResourceUsage {
+    pub used_bytes: u64
+    pub total_bytes: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracCPUCores {
+    pub physical: u64
+    pub logical: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracOSInfo {
+    pub name: std.ffi.MutPtr<u8>
+    pub version: std.ffi.MutPtr<u8>
+    pub id: std.ffi.MutPtr<u8>
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracDiskInfo {
+    pub name: std.ffi.MutPtr<u8>
+    pub mount_point: std.ffi.MutPtr<u8>
+    pub filesystem: std.ffi.MutPtr<u8>
+    pub drive_type: std.ffi.MutPtr<u8>
+    pub total_bytes: u64
+    pub used_bytes: u64
+    pub is_system_drive: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracDiskInfoList {
+    pub items: std.ffi.MutPtr<DracDiskInfo>
+    pub count: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracDisplayInfo {
+    pub id: u64
+    pub width: u64
+    pub height: u64
+    pub refresh_rate: f64
+    pub is_primary: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracDisplayInfoList {
+    pub items: std.ffi.MutPtr<DracDisplayInfo>
+    pub count: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracNetworkInterface {
+    pub name: std.ffi.MutPtr<u8>
+    pub ipv4_address: std.ffi.MutPtr<u8>
+    pub ipv6_address: std.ffi.MutPtr<u8>
+    pub mac_address: std.ffi.MutPtr<u8>
+    pub is_up: bool
+    pub is_loopback: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracNetworkInterfaceList {
+    pub items: std.ffi.MutPtr<DracNetworkInterface>
+    pub count: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracBattery {
+    pub status: i32
+    pub percentage: u8
+    pub time_remaining_secs: i64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracPluginInfo {
+    pub name: std.ffi.MutPtr<u8>
+    pub version: std.ffi.MutPtr<u8>
+    pub author: std.ffi.MutPtr<u8>
+    pub description: std.ffi.MutPtr<u8>
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracPluginInfoList {
+    pub items: std.ffi.MutPtr<DracPluginInfo>
+    pub count: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracPluginFieldValueArray {
+    pub items: std.ffi.MutPtr<DracPluginFieldValue>
+    pub count: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracPluginFieldValueObject {
+    pub items: std.ffi.MutPtr<DracPluginField>
+    pub count: u64
+}
+
+@repr(C, union)
+@derive(Copy)
+pub struct DracPluginFieldValuePayload {
+    pub bool_value: bool
+    pub i64_value: i64
+    pub u64_value: u64
+    pub f64_value: f64
+    pub string_value: std.ffi.MutPtr<u8>
+    pub array_value: DracPluginFieldValueArray
+    pub object_value: DracPluginFieldValueObject
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracPluginFieldValue {
+    pub kind: i32
+    pub payload: DracPluginFieldValuePayload
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracPluginField {
+    pub key: std.ffi.MutPtr<u8>
+    pub value: DracPluginFieldValue
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DracPluginFieldList {
+    pub items: std.ffi.MutPtr<DracPluginField>
+    pub count: u64
+}
+
+/// Wraps a malloc'ed address in a mutable pointer; `0` is the null pointer.
+pub fn mut_ptr<T>(addr: u64) -> std.ffi.MutPtr<T> needs { std.Unsafe } {
+    if addr == 0 {
+        std.ffi.MutPtr.null<T>()
+    } else {
+        std.ffi.MutPtr.from_raw<T>(addr)
+    }
+}
+

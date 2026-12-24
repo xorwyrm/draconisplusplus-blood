@@ -1,0 +1,248 @@
+/// Shared data types: every probe, renderer and format speaks these.
+namespace drac
+
+/// The general category of a failed readout.
+@derive(Copy, Eq, Show)
+pub enum Code {
+    ApiUnavailable
+    ConfigurationError
+    CorruptedData
+    InternalError
+    InvalidArgument
+    IoError
+    NetworkError
+    NotFound
+    NotSupported
+    Other
+    OutOfMemory
+    ParseError
+    PermissionDenied
+    PermissionRequired
+    PlatformSpecific
+    ResourceExhausted
+    Timeout
+    UnavailableFeature
+}
+
+/// The position of the code in the C API's `DracErrorCode` numbering.
+pub fn Code.index(c: Code) -> u64 {
+    match c {
+        .ApiUnavailable => 0,
+        .ConfigurationError => 1,
+        .CorruptedData => 2,
+        .InternalError => 3,
+        .InvalidArgument => 4,
+        .IoError => 5,
+        .NetworkError => 6,
+        .NotFound => 7,
+        .NotSupported => 8,
+        .Other => 9,
+        .OutOfMemory => 10,
+        .ParseError => 11,
+        .PermissionDenied => 12,
+        .PermissionRequired => 13,
+        .PlatformSpecific => 14,
+        .ResourceExhausted => 15,
+        .Timeout => 16,
+        .UnavailableFeature => 17,
+    }
+}
+
+/// The code at a C API `DracErrorCode` position, when there is one.
+pub fn Code.from_index(index: u64) -> Option<Code> {
+    match index {
+        0 => .Some(.ApiUnavailable),
+        1 => .Some(.ConfigurationError),
+        2 => .Some(.CorruptedData),
+        3 => .Some(.InternalError),
+        4 => .Some(.InvalidArgument),
+        5 => .Some(.IoError),
+        6 => .Some(.NetworkError),
+        7 => .Some(.NotFound),
+        8 => .Some(.NotSupported),
+        9 => .Some(.Other),
+        10 => .Some(.OutOfMemory),
+        11 => .Some(.ParseError),
+        12 => .Some(.PermissionDenied),
+        13 => .Some(.PermissionRequired),
+        14 => .Some(.PlatformSpecific),
+        15 => .Some(.ResourceExhausted),
+        16 => .Some(.Timeout),
+        17 => .Some(.UnavailableFeature),
+        _ => .None,
+    }
+}
+
+/// Why a readout failed. The one error type this program raises across module boundaries.
+@derive(Show)
+pub struct Error {
+    pub code: Code
+    pub message: str
+}
+
+pub fn Error.new(code: Code, move message: str) -> Error { Error { code, message } }
+
+@derive(Eq, Show, std.Json)
+pub struct OsInfo {
+    pub name: str
+    pub version: str
+    pub id: str
+}
+
+/// The name and version, or the name alone for a distro without versions.
+pub fn OsInfo.full_name(os: OsInfo) -> str {
+    if os.version.is_empty() { os.name.clone() } else { "${os.name} ${os.version}" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage {
+    pub used: u64
+    pub total: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CpuCores {
+    pub physical: u64
+    pub logical: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiskInfo {
+    pub name: str
+    pub mount_point: str
+    pub filesystem: str
+    pub drive_type: str
+    pub total: u64
+    pub used: u64
+    pub is_system: bool
+}
+
+@derive(Show, std.Json)
+pub struct DisplayInfo {
+    pub id: u64
+    pub width: u64
+    pub height: u64
+    pub refresh_hz: f64
+    pub is_primary: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NetInterface {
+    pub name: str
+    pub ipv4: Option<str>
+    pub ipv6: Option<str>
+    pub mac: Option<str>
+    pub is_up: bool
+    pub is_loopback: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BatteryStatus { Unknown, Charging, Discharging, Full, NotPresent }
+
+@derive(Copy, Eq, Show)
+pub struct Battery {
+    pub status: BatteryStatus
+    pub percentage: Option<u8>
+    pub seconds_remaining: Option<u64>
+}
+
+/// ANSI 256-colour indexes 0..15; `Color.index` answers the number.
+@derive(Copy, Eq, Show)
+pub enum Color {
+    Black, Red, Green, Yellow, Blue, Magenta, Cyan, White
+    Gray, BrightRed, BrightGreen, BrightYellow, BrightBlue, BrightMagenta, BrightCyan, BrightWhite
+}
+
+/// The ANSI 256-colour index 0..15.
+pub fn Color.index(c: Color) -> u8 {
+    match c {
+        .Black => 0,
+        .Red => 1,
+        .Green => 2,
+        .Yellow => 3,
+        .Blue => 4,
+        .Magenta => 5,
+        .Cyan => 6,
+        .White => 7,
+        .Gray => 8,
+        .BrightRed => 9,
+        .BrightGreen => 10,
+        .BrightYellow => 11,
+        .BrightBlue => 12,
+        .BrightMagenta => 13,
+        .BrightCyan => 14,
+        .BrightWhite => 15,
+    }
+}
+
+/// One value a provider reports. `Object` entries stay sorted by key.
+@derive(Show)
+pub enum Field {
+    Bool(bool)
+    Int(i64)
+    UInt(u64)
+    Float(f64)
+    Text(str)
+    List(Vec<Field>)
+    Object(Vec<FieldEntry>)
+}
+
+@derive(Show)
+pub struct FieldEntry {
+    pub key: str
+    pub value: Field
+}
+
+/// What one info provider reported: `fields` is `None` when collection failed.
+@derive(Show)
+pub struct Reading {
+    pub id: str
+    pub icon: str
+    pub label: str
+    pub fields: Option<Vec<FieldEntry>>
+    pub value: Option<str>
+    pub error: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PluginType { InfoProvider, OutputFormat }
+
+@derive(Show)
+pub struct PluginMeta {
+    /// The directory name, such as `json_format`; `--refresh-plugin` and config tables use it.
+    pub id: str
+    /// The display name, such as `JSON Format`.
+    pub name: str
+    pub version: str
+    pub author: str
+    pub description: str
+    pub kind: PluginType
+    pub needs_network: bool
+    pub needs_filesystem: bool
+    pub needs_admin: bool
+    pub needs_caching: bool
+    /// The fields an info provider can report, for `--plugin-info`.
+    pub fields: Vec<str> = []
+}
+
+/// A key and its text, kept sorted by key wherever a list of these is passed around.
+@derive(Eq, Show)
+pub struct Pair {
+    pub key: str
+    pub value: str
+}
+
+/// Everything the program may ask of the machine. A function declares the narrowest row it
+/// needs; anything it declares is in here, so `main` can always call it.
+pub bundle Rt = {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll,
+    std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.Log, drac.libc.Sys
+}
+
+/// A readout: never asked for, answered, or failed.
+@derive(Show)
+pub enum Readout<T> {
+    Skipped
+    Value(T)
+    Failed(Error)
+}

@@ -1,0 +1,34 @@
+/// The Windows half of the provider, through `drac.libc.Sys` (`c/container_info_windows.c`).
+namespace container_info
+
+priv struct WslInfo {
+    version: str
+    endpoint: str
+    error: str
+    running: u64
+    total: u64
+    available: bool
+    active: bool
+}
+
+priv fn wsl_info() -> WslInfo needs { drac.libc.Sys } {
+    let version_buf: [u8; 64] = [0; 64]
+    let endpoint_buf: [u8; 64] = [0; 64]
+    let error_buf: [u8; 512] = [0; 512]
+    let running = drac.native.U64 { v: 0 }
+    let total = drac.native.U64 { v: 0 }
+    let available = drac.native.U8 { v: 0 }
+    let active = drac.native.U8 { v: 0 }
+    if std.os.target() is .Windows {
+        drac.libc.Sys.container_wslc(mut version_buf, mut endpoint_buf, mut error_buf, mut running, mut total, mut available, mut active)
+    }
+    WslInfo {
+        version: drac.native.text_of(version_buf),
+        endpoint: drac.native.text_of(endpoint_buf),
+        error: drac.native.text_of(error_buf),
+        running: running.v,
+        total: total.v,
+        available: available.v != 0,
+        active: active.v != 0,
+    }
+}

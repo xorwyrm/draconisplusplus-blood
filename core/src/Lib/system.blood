@@ -1,0 +1,201 @@
+/// The `core::system` readouts of the C++ library, on top of the probes, cached where the C++ ones are.
+namespace drac.system
+
+/// Every interface and the one the default route uses, as one query.
+@derive(Eq, Show)
+pub struct NetworkSnapshot {
+    pub interfaces: Vec<drac.NetInterface>
+    pub primary_interface: Option<drac.NetInterface>
+}
+
+/// Memory in use and installed.
+pub fn get_mem_info(mut cache: drac.cache.Cache) -> drac.Usage needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    drac.probe.os.memory()?
+}
+
+/// The operating system's name, version and ID.
+pub fn get_operating_system(mut cache: drac.cache.Cache) -> drac.OsInfo needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<drac.OsInfo>("windows_os_version", drac.cache.Policy.in_memory(), { => drac.native.os_info()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or_set("macos_os_info", { => drac.probe.os.os_info()? })?
+    }
+    cache.get_or_set("linux_os_version", { => drac.probe.os.os_info()? })?
+}
+
+/// The desktop environment's name.
+pub fn get_desktop_environment(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<str>("windows_desktop_environment", drac.cache.Policy.in_memory(), { => drac.native.desktop()? })?
+    }
+    if std.os.target() is .MacOs {
+        return drac.probe.os.desktop()?
+    }
+    cache.get_or_set("linux_desktop_environment", { => drac.probe.os.desktop()? })?
+}
+
+/// The window manager's or compositor's name.
+pub fn get_window_manager(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<str>("windows_wm", drac.cache.Policy { place: .Temp, ttl_s: .Some(300) }, { => drac.native.window_manager()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or_set("macos_wm", { => drac.display.window_manager()? })?
+    }
+    cache.get_or_set("linux_wm", { => drac.display.window_manager()? })?
+}
+
+/// The login shell's name.
+pub fn get_shell(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<str>("windows_shell", drac.cache.Policy.in_memory(), { => drac.native.shell()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or<str>("macos_shell", drac.cache.Policy.temp_directory(), { => drac.probe.os.shell()? })?
+    }
+    cache.get_or_set("linux_shell", { => drac.probe.os.shell()? })?
+}
+
+/// The machine's product name.
+pub fn get_host(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<str>("windows_host", drac.cache.Policy.in_memory(), { => drac.native.host()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or<str>("macos_host", drac.cache.Policy.never_expire(), { => drac.probe.os.host()? })?
+    }
+    cache.get_or_set("linux_host", { => drac.probe.os.host()? })?
+}
+
+/// The processor's brand string.
+pub fn get_cpu_model(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<str>("windows_cpu_model", drac.cache.Policy.in_memory(), { => drac.native.cpu_model()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or<str>("macos_cpu_model", drac.cache.Policy.never_expire(), { => drac.probe.os.cpu_model()? })?
+    }
+    drac.probe.os.cpu_model()?
+}
+
+/// Physical and logical processor counts.
+pub fn get_cpu_cores(mut cache: drac.cache.Cache) -> drac.CpuCores needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<drac.CpuCores>("windows_cpu_cores", drac.cache.Policy.in_memory(), { => drac.native.cpu_cores()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or<drac.CpuCores>("macos_cpu_cores", drac.cache.Policy.never_expire(), { => drac.probe.os.cpu_cores()? })?
+    }
+    drac.probe.os.cpu_cores()?
+}
+
+/// The first graphics card's name.
+pub fn get_gpu_model(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<str>("windows_gpu_model", drac.cache.Policy.never_expire(), { => drac.native.gpu_model()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or<str>("macos_gpu", drac.cache.Policy.never_expire(), { =>
+            let devices = drac.probe.gpu.devices()
+            drac.probe.gpu.model(devices)?
+        })?
+    }
+    cache.get_or_set("linux_gpu_model", { =>
+        let devices = drac.probe.gpu.devices()
+        drac.probe.gpu.model(devices)?
+    })?
+}
+
+/// The kernel's release string.
+pub fn get_kernel_version(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return cache.get_or<str>("windows_kernel_version", drac.cache.Policy.in_memory(), { => drac.native.kernel()? })?
+    }
+    if std.os.target() is .MacOs {
+        return cache.get_or<str>("macos_kernel", drac.cache.Policy.temp_directory(), { => drac.probe.os.kernel()? })?
+    }
+    cache.get_or_set("linux_kernel_version", { => drac.probe.os.kernel()? })?
+}
+
+/// The root filesystem's usage.
+pub fn get_disk_usage(mut cache: drac.cache.Cache) -> drac.Usage needs { drac.libc.Sys } fails { drac.Error } {
+    drac.probe.disk.usage()?
+}
+
+/// Every mounted block filesystem.
+pub fn get_disks(mut cache: drac.cache.Cache) -> Vec<drac.DiskInfo> needs { std.sys.Fs, drac.libc.Sys } fails { drac.Error } {
+    drac.probe.disk.all()?
+}
+
+/// The filesystem mounted at `/`.
+pub fn get_system_disk(mut cache: drac.cache.Cache) -> drac.DiskInfo needs { drac.libc.Sys } fails { drac.Error } {
+    drac.probe.disk.system()?
+}
+
+/// The filesystem holding `path`.
+pub fn get_disk_by_path(path: str, mut cache: drac.cache.Cache) -> drac.DiskInfo needs { drac.libc.Sys } fails { drac.Error } {
+    drac.probe.disk.by_path(path)?
+}
+
+/// Seconds since boot.
+pub fn get_uptime() -> u64 needs { drac.libc.Sys } fails { drac.Error } {
+    drac.probe.os.uptime()?
+}
+
+/// Every output of the display server.
+pub fn get_outputs(mut cache: drac.cache.Cache) -> Vec<drac.DisplayInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs {
+        return cache.get_or<Vec<drac.DisplayInfo>>("macos_outputs", drac.cache.Policy.temp_directory(), { => drac.display.outputs()? })?
+    }
+    drac.display.outputs()?
+}
+
+/// The display server's primary output.
+pub fn get_primary_output(mut cache: drac.cache.Cache) -> drac.DisplayInfo needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs {
+        return cache.get_or<drac.DisplayInfo>("macos_primary_output", drac.cache.Policy.temp_directory(), { => drac.display.primary_output()? })?
+    }
+    drac.display.primary_output()?
+}
+
+/// Every network interface with an address.
+pub fn get_network_interfaces(mut cache: drac.cache.Cache) -> Vec<drac.NetInterface> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows { return drac.native.interfaces()? }
+    if std.os.target() is .MacOs {
+        return cache.get_or<Vec<drac.NetInterface>>("macos_network_interfaces", drac.cache.Policy.temp_directory(), { => drac.probe.net.interfaces()? })?
+    }
+    cache.get_or_set("linux_network_interfaces", { => drac.probe.net.interfaces()? })?
+}
+
+/// The interface the default route uses.
+pub fn get_primary_network_interface(mut cache: drac.cache.Cache) -> drac.NetInterface needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs {
+        return cache.get_or<drac.NetInterface>("macos_primary_network_interface", drac.cache.Policy.temp_directory(), { => drac.probe.net.primary()? })?
+    }
+    cache.get_or_set(if std.os.target() is .Windows { "windows_primary_network_interface" } else { "linux_primary_network_interface" }, { => drac.probe.net.primary()? })?
+}
+
+/// Every interface, plus the primary one when it can be named.
+pub fn get_network_snapshot(mut cache: drac.cache.Cache) -> NetworkSnapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    let interfaces = get_network_interfaces(mut cache)?
+    let primary: Option<drac.NetInterface> = try {
+        .Some(get_primary_network_interface(mut cache)?)
+    } catch {
+        drac.Error { .. } => .None,
+    }
+    NetworkSnapshot { interfaces, primary_interface: primary }
+}
+
+/// The first battery's charge and remaining time.
+pub fn get_battery_info(mut cache: drac.cache.Cache) -> drac.Battery needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    drac.probe.os.battery()?
+}
+
+/// The distribution's ID: from `/etc/os-release` on Linux, `"macos"` or `"windows"` elsewhere.
+pub fn get_distro_id(mut cache: drac.cache.Cache) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows {
+        return drac.native.distro_id()
+    }
+    cache.get_or_set("linux_distro_id", { => drac.probe.os.distro_id()? })?
+}

@@ -1,0 +1,31 @@
+/// Port of core/tests/test_env.cpp: environment get, set and unset.
+namespace drac.env_tests
+
+test "get returns NotFound for a missing variable" {
+    provide { std.sys.Host, drac.env.EnvSys } {
+        match (try drac.env.get("DRAC_TEST_NONEXISTENT_VAR_12345")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code is .NotFound,
+        }
+    }
+}
+
+test "set and get round-trip" {
+    provide { std.sys.Host, drac.env.EnvSys } {
+        drac.env.set("DRAC_TEST_VAR", "test_value")?
+        let value = drac.env.get("DRAC_TEST_VAR")?
+        assert value == "test_value"
+        drac.env.unset("DRAC_TEST_VAR")?
+    }
+}
+
+test "unset removes the variable" {
+    provide { std.sys.Host, drac.env.EnvSys } {
+        drac.env.set("DRAC_TEST_VAR2", "value")?
+        drac.env.unset("DRAC_TEST_VAR2")?
+        match (try drac.env.get("DRAC_TEST_VAR2")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code is .NotFound,
+        }
+    }
+}

@@ -1,0 +1,226 @@
+/// Draconis++ in Blood: the program entry.
+namespace draconis
+
+/// Writes `text` to stdout; the exit status.
+priv fn print(text: str) -> u8 needs { std.sys.Stdio, std.Log } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => return failed("failed to write the output: ${kind.message()}"),
+    }
+    0
+}
+
+/// Reports `message`; the exit status.
+priv fn failed(message: str) -> u8 needs { std.Log } {
+    std.Log.log(.Error, "main", message)
+    1
+}
+
+/// The plugin manager for `cfg`; `refresh` is the plugin this process was started to refresh.
+priv fn plugin_manager(cfg: draconis.config.Config, move refresh: Option<str>) -> drac.host.Manager {
+    let plugins = drac.host.Manager.new(drac.host.Options {
+        enabled: cfg.plugins_enabled,
+        auto_load: if refresh is .Some(_) { [] } else { cfg.plugins_auto_load.clone() },
+        settings: cfg.plugin_tables.clone(),
+        offers_refresh: true,
+        refresh_plugin: refresh,
+    })
+    if draconis.baked.ENABLED { draconis.baked.configure(mut plugins.statics) }
+    plugins
+}
+
+/// `--refresh-plugin`: refresh one provider's cache and exit without output.
+priv fn run_refresh(name: str) -> u8 needs { drac.Rt } {
+    let cfg = draconis.config.load()
+    let cache = drac.cache.Cache.open(false)
+    let plugins = plugin_manager(cfg, .Some(name.clone()))
+    let refreshed = try {
+        plugins.initialize(mut cache)?
+        plugins.load(name, mut cache)?
+        plugins.collect_one(name, mut cache) is .Some(reading) && reading.fields is .Some(_)
+    } catch { drac.Error { .. } => false }
+    if refreshed { 0 } else { 1 }
+}
+
+/// `--bake-config`: write the source file that compiles a config in.
+priv fn run_bake(opts: draconis.args.Options) -> u8 needs { drac.Rt } {
+    if drac.split.LEAN { return failed(drac.split.hand_over().message) }
+    let problem = try {
+        draconis.bake.bake(opts.bake_config, opts.bake_out)?
+        return 0
+    } catch {
+        drac.Error { message, .. } => message.clone(),
+        std.sys.IoError { path, .. } => "can't read or write $path",
+        std.Malformed { .. } => "the config isn't UTF-8",
+    }
+    std.Log.log(.Error, "bake", problem)
+    1
+}
+
+/// Runs the program inside its services; the exit status.
+pub fn run() -> u8 needs { drac.Rt } {
+    let args = std.os.args()
+    let parsed: draconis.args.Parsed = try {
+        draconis.args.parse(args)?
+    } catch {
+        drac.Error { message, .. } => {
+            provide { drac.log.Terminal(.Info) } {
+                std.Log.log(.Error, "main", message)
+            }
+            return 1
+        },
+    }
+    match parsed {
+        .Print(text) => {
+            let status: u8 = 0
+            provide { drac.log.Terminal(.Info) } { status = print(text) }
+            status
+        },
+        .Run(opts) => run_options(opts),
+    }
+}
+
+priv fn run_options(opts: draconis.args.Options) -> u8 needs { drac.Rt } {
+    let status: u8 = 0
+    provide { drac.log.Terminal(opts.log_level) } {
+        status = dispatch(opts)
+    }
+    status
+}
+
+priv fn dispatch(opts: draconis.args.Options) -> u8 needs { drac.Rt } {
+    if opts.refresh_plugin.len() > 0 {
+        return run_refresh(opts.refresh_plugin)
+    }
+
+    if opts.bake_config.len() > 0 {
+        return run_bake(opts)
+    }
+
+    if opts.clear_cache {
+        let cache = drac.cache.Cache.open(opts.ignore_cache)
+        let removed = cache.invalidate_all()
+        let out = std.text.with_capacity(64)
+        if removed > 0 {
+            out.push("Removed ")
+            std.text.push_u64(mut out, removed)
+            out.push(" files.\n")
+        } else {
+            out.push("No cache files were found to clear.\n")
+        }
+        return print(out)
+    }
+
+    if opts.completions.len() > 0 {
+        let text = draconis.completions.script(opts.completions) catch {
+            drac.Error { message, .. } => return failed(message),
+        }
+        return print(text)
+    }
+
+    if opts.show_config_path && draconis.baked.ENABLED {
+        return print("Using precompiled configuration (no external config file).\n")
+    }
+
+    if opts.show_config_path {
+        let p = draconis.config.path()
+        let out = std.text.with_capacity(p.len() + 1)
+        out.push(p)
+        out.push("\n")
+        return print(out)
+    }
+
+    let cfg = draconis.config.load()
+    let locale = if opts.language.len() > 0 {
+        drac.locale.Locale.pick(.Some(opts.language.clone()))
+    } else {
+        drac.locale.Locale.pick(cfg.language)
+    }
+
+    if opts.logo_path.len() > 0 {
+        cfg.logo.path = .Some(opts.logo_path.clone())
+    }
+    if opts.logo_protocol.len() > 0 {
+        cfg.logo.protocol = draconis.config.LogoProtocol.from_name(opts.logo_protocol)
+    }
+    if opts.logo_width > 0 {
+        cfg.logo.width = .Some(opts.logo_width)
+    }
+    if opts.logo_height > 0 {
+        cfg.logo.height = .Some(opts.logo_height)
+    }
+
+    let cache = drac.cache.Cache.open(opts.ignore_cache)
+    let plugins = plugin_manager(cfg, .None)
+    let full = opts.doctor || opts.format.len() > 0
+    if opts.list_plugins || opts.plugin_info.len() > 0 || opts.benchmark || full || draconis.info.needs_plugins(cfg, opts.compact, full) {
+        plugins.initialize(mut cache) catch {
+            e => std.Log.log(.Warn, "main", "Plugin system initialization failed: ${e.message}")
+        }
+    }
+    if opts.list_plugins || opts.plugin_info.len() > 0 {
+        plugins.load_of_type(.InfoProvider, mut cache) { _id => true }
+        plugins.load_of_type(.OutputFormat, mut cache) { _id => true }
+    }
+
+    if opts.list_plugins {
+        return print(draconis.cli.list_plugins(plugins))
+    }
+
+    if opts.plugin_info.len() > 0 {
+        return match draconis.cli.plugin_info(plugins, opts.plugin_info) {
+            .Ok(text) => print(text),
+            .Err(message) => failed(message),
+        }
+    }
+
+    if opts.benchmark {
+        return print(draconis.cli.benchmark(mut cache, mut plugins, cfg))
+    }
+
+    let data = draconis.info.collect(mut cache, mut plugins, cfg, opts.compact, full)
+
+    if opts.doctor {
+        return print(draconis.cli.doctor_report(data))
+    }
+
+    if opts.format.len() > 0 {
+        let text = draconis.cli.formatted(mut plugins, opts.format, data, mut cache) catch {
+            drac.Error { message, .. } => return failed(message),
+        }
+        return print(text)
+    }
+
+    if opts.compact.len() > 0 {
+        let text = draconis.cli.compact(opts.compact, data)
+        let out = std.text.with_capacity(text.len() + 1)
+        out.push(text)
+        out.push("\n")
+        return print(out)
+    }
+
+    let logo: Option<draconis.ui.logo.Logo> = if opts.no_ascii {
+        .None
+    } else {
+        draconis.ui.logo.image(cfg.logo, 0)
+    }
+    let size: draconis.ui.logo.TermSize = if cfg.responsive {
+        draconis.ui.logo.term_size(opts.width)
+    } else {
+        match opts.width {
+            .Some(w) => draconis.ui.logo.TermSize { cols: .Some(w), rows: .None },
+            .None => draconis.ui.logo.TermSize { cols: .None, rows: .None },
+        }
+    }
+    print(draconis.ui.layout.render(cfg, data, locale, opts.no_ascii, logo, size))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        // Makes the console draw colors, where it doesn't by itself.
+        if std.os.target() is .Windows { let _ = std.sys.ColorMode.Always.is_enabled(1) }
+        let status = run()
+        // The output is written: skip freeing what the kernel frees anyway.
+        std.sys.Process.exit(status)
+        status
+    }
+}

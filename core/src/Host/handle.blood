@@ -1,0 +1,259 @@
+/// An independent plugin instance, the counterpart of the C++ `PluginHandle` / `createInfoProvider`.
+///
+/// Each handle owns its own plugin state (compiled-in plugins are cheap to create), so several
+/// handles of the same plugin do not share configuration, readiness or collected fields.
+namespace drac.host
+
+pub struct Handle {
+    pub name: str
+    pub meta: drac.PluginMeta
+    pub statics: StaticPlugins
+    pub library: Option<Library>
+    pub initialized: bool
+    pub ready: bool
+    pub reading: Option<drac.Reading>
+}
+
+/// Builds a handle for an information provider, closing an opened library of another kind.
+priv fn make_handle(name: str, move meta: drac.PluginMeta, move library: Option<Library>) -> Handle needs { drac.Rt } fails { drac.Error } {
+    if meta.kind is .InfoProvider {
+        return Handle {
+            name: name.clone(),
+            meta,
+            statics: StaticPlugins.create(),
+            library,
+            initialized: false,
+            ready: false,
+            reading: .None,
+        }
+    }
+    match move library {
+        .Some(l) => {
+            let closed = l
+            closed.close()
+        },
+        .None => {},
+    }
+    fail drac.Error.new(.InvalidArgument, "Plugin is not an information provider")
+}
+
+priv fn open_library_handle(name: str, path: str) -> Handle needs { drac.Rt } fails { drac.Error } {
+    let library = Library.open(name, path)?
+    let meta = Library.metadata(library)
+    make_handle(name, move meta, move .Some(library))?
+}
+
+/// Opens `name` from an exact path, the compiled-in plugins, or the search paths, without
+/// initializing it. Only information providers can be opened.
+pub fn Handle.open(name: str, path: Option<str>, search_paths: Vec<str>) -> Handle needs { drac.Rt } fails { drac.Error } {
+    if path is .Some(exact) {
+        if !(is_regular_file(exact)?) { fail drac.Error.new(.NotFound, "Plugin '$name' not found") }
+        return open_library_handle(name, exact)?
+    }
+    if static_metadata(name) is .Some(meta) {
+        return make_handle(name, move meta, move .None)?
+    }
+    let dirs = if search_paths.is_empty() { default_search_paths() } else { search_paths.clone() }
+    let filename = "${name}${LIBRARY_EXTENSION}"
+    for dir in dirs {
+        let candidate = std.path.join(dir, filename)
+        if is_regular_file(candidate)? {
+            return open_library_handle(name, candidate)?
+        }
+    }
+    fail drac.Error.new(.NotFound, "Plugin '$name' not found")
+}
+
+pub fn Handle.set_config(mut h: Handle, toml: str) -> () needs { drac.Rt } fails { drac.Error } {
+    if h.library is .None {
+        h.statics.set_config(h.name, toml)?
+        return
+    }
+    let lib = take_library(mut h)
+    match move lib {
+        .Some(l) => {
+            let result: Result<(), drac.Error> = try { l.set_config(toml)? }
+            h.library = .Some(l)
+            match result {
+                .Ok(_) => {},
+                .Err(err) => fail err,
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn ensure_dir(dir: str) -> () needs { std.sys.Fs } fails { drac.Error } {
+    match try { stat_following(dir)? } {
+        .Ok(st) => {
+            if st.kind is .Dir { return }
+            fail drac.Error.new(.IoError, "Cannot create plugin directory '$dir': not a directory")
+        },
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                fail drac.Error.new(.IoError, "Cannot inspect plugin directory '$dir': ${err.kind.message()}")
+            }
+        },
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => fail drac.Error.new(.IoError, "Cannot create plugin directory '$dir': ${kind.message()}"),
+    }
+}
+
+/// Creates the plugin context directories; fails when something other than a directory is there.
+priv fn ensure_plugin_dirs(ctx: drac.plugin.Context) -> () needs { std.sys.Fs } fails { drac.Error } {
+    ensure_dir(ctx.config_dir)?
+    ensure_dir(ctx.cache_dir)?
+    ensure_dir(ctx.data_dir)?
+}
+
+/// Takes the library out of a handle so its mutable state can be used, to be put back afterwards.
+priv fn take_library(mut h: Handle) -> Option<Library> {
+    std.mem.replace(mut h.library, Option<Library>.None)
+}
+
+pub fn Handle.initialize(mut h: Handle, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) -> () needs { drac.Rt } fails { drac.Error } {
+    if h.initialized && h.ready { return }
+    ensure_plugin_dirs(ctx)?
+    if h.library is .None {
+        h.statics.initialize(h.name, ctx, mut cache)?
+        h.initialized = true
+        h.ready = h.statics.is_ready(h.name)
+        if !h.ready {
+            fail drac.Error.new(.ApiUnavailable, "Plugin initialized but is not ready")
+        }
+        return
+    }
+    let lib = take_library(mut h)
+    match move lib {
+        .Some(l) => {
+            let started: Result<(), drac.Error> = try l.start(ctx, cache.ignore)
+            match started {
+                .Ok(_) => {
+                    h.library = .Some(l)
+                    h.initialized = true
+                    h.ready = true
+                },
+                .Err(err) => {
+                    h.library = .Some(l)
+                    h.initialized = false
+                    h.ready = false
+                    fail err
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn Handle.is_ready(h: Handle) -> bool {
+    if h.library is .None {
+        h.statics.is_ready(h.name)
+    } else {
+        h.ready
+    }
+}
+
+pub fn Handle.is_enabled(h: Handle) -> bool needs { drac.Rt } {
+    match h.library {
+        .Some(l) => l.is_enabled(),
+        .None => h.statics.is_enabled(h.name),
+    }
+}
+
+/// Collects the provider's data and stores its reading for `fields`, `display_value` and
+/// `last_error`.
+pub fn Handle.collect(mut h: Handle, mut cache: drac.cache.Cache) -> () needs { drac.Rt } fails { drac.Error } {
+    if h.library is .None {
+        let collected: Result<(), drac.Error> = try h.statics.collect_data(h.name, mut cache)
+        let reading = drac.Reading {
+            id: h.statics.provider_id(h.name),
+            icon: h.statics.display_icon(h.name),
+            label: h.statics.display_label(h.name),
+            fields: .None,
+            value: .None,
+            error: .None,
+        }
+        if collected is .Err(err) {
+            reading.error = .Some(err.message.clone())
+            h.reading = .Some(reading)
+            fail err
+        }
+        reading.fields = .Some(h.statics.fields(h.name))
+        let value: Result<str, drac.Error> = try h.statics.display_value(h.name)
+        match move value {
+            .Ok(text) => reading.value = .Some(text),
+            .Err(err) => reading.error = .Some(err.message.clone()),
+        }
+        if h.statics.last_error(h.name) is .Some(message) {
+            reading.error = .Some(message)
+        }
+        h.reading = .Some(reading)
+        return
+    }
+    let lib = take_library(mut h)
+    match move lib {
+        .Some(l) => {
+            let collected = l.collect()
+            h.library = .Some(l)
+            match collected {
+                .Ok(reading) => {
+                    h.reading = reading
+                },
+                .Err(failure) => {
+                    h.reading = .Some(failure.reading)
+                    fail failure.error
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn Handle.fields(h: Handle) -> Vec<drac.FieldEntry> {
+    match h.reading {
+        .Some(reading) => match reading.fields {
+            .Some(fields) => fields.clone(),
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+pub fn Handle.display_value(h: Handle) -> str fails { drac.Error } {
+    match h.reading {
+        .Some(reading) => match reading.value {
+            .Some(value) => value.clone(),
+            .None => match reading.error {
+                .Some(message) => fail drac.Error.new(.NotFound, message.clone()),
+                .None => fail drac.Error.new(.NotFound, "No display value"),
+            },
+        },
+        .None => fail drac.Error.new(.NotFound, "No display value"),
+    }
+}
+
+pub fn Handle.last_error(h: Handle) -> Option<str> {
+    match h.reading {
+        .Some(reading) => reading.error.clone(),
+        .None => .None,
+    }
+}
+
+pub fn Handle.close(mut h: Handle) needs { drac.Rt } {
+    if h.library is .Some(_) {
+        let lib = take_library(mut h)
+        match move lib {
+            .Some(l) => {
+                let closed = l
+                closed.close()
+            },
+            .None => {},
+        }
+    } else if h.initialized {
+        h.statics.shutdown(h.name)
+    }
+    h.initialized = false
+    h.ready = false
+    h.reading = .None
+}

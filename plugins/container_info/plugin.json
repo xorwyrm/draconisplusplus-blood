@@ -1,0 +1,11 @@
+{
+  "name": "container_info",
+  "description": "Reports local container runtime availability and container counts",
+  "type": "info_provider",
+  "platforms": [
+    "linux",
+    "darwin",
+    "windows"
+  ],
+  "optional": true
+}

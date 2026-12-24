@@ -1,0 +1,31 @@
+/// Port of plugins/tests/test_yaml.cpp: plugin fields become YAML maps, sequences and quoted scalars.
+namespace yaml_format
+
+test "plugin fields become yaml maps sequences and quoted scalars" {
+    let cache = drac.cache.Cache.at("")
+    let plugin = Plugin.create()
+    plugin.initialize(drac.plugin.Context { config_dir: "", cache_dir: "", data_dir: "" }, mut cache)?
+    let fields: Vec<drac.FieldEntry> = [
+        drac.FieldEntry {
+            key: "object",
+            value: .Object([
+                drac.FieldEntry { key: "enabled", value: .Bool(true) },
+                drac.FieldEntry { key: "count", value: .Int(2) },
+            ]),
+        },
+        drac.FieldEntry { key: "array", value: .List([.Text("true"), .Bool(false)]) },
+    ]
+    let readings: Vec<drac.Reading> = [
+        drac.Reading {
+            id: "fixture",
+            icon: "",
+            label: "",
+            fields: .Some(fields),
+            value: .None,
+            error: .None,
+        },
+    ]
+    let output = plugin.format_output("yaml", [], readings)?
+    let expected = "---\nplugins:\n  fixture:\n    \"array\":\n      - \"true\"\n      - false\n    \"object\":\n      \"count\": 2\n      \"enabled\": true\n"
+    assert output == expected
+}

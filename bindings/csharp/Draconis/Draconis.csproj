@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <DracLibDir Condition="'$(DracLibDir)' == '' and '$(DRACONIS_LIB_DIR)' != ''">$(DRACONIS_LIB_DIR)</DracLibDir>
+    <DracLibDir Condition="'$(DracLibDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\out\lib'))</DracLibDir>
+  </PropertyGroup>
+
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <None Include="$(DracLibDir)/draconis_c.dll" CopyToOutputDirectory="PreserveNewest" Link="draconis_c.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <None Include="$(DracLibDir)/libdraconis_c.dylib" CopyToOutputDirectory="PreserveNewest" Link="libdraconis_c.dylib" />
+  </ItemGroup>
+  <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('Windows')) and !$([MSBuild]::IsOSPlatform('OSX'))">
+    <None Include="$(DracLibDir)/libdraconis_c.so" CopyToOutputDirectory="PreserveNewest" Link="libdraconis_c.so" />
+  </ItemGroup>
+</Project>

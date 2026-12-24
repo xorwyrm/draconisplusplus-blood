@@ -1,0 +1,482 @@
+/// A small Wayland client: just enough to name the compositor and list outputs.
+namespace drac.display.wayland
+
+priv const DISPLAY_ID: u32 = 1
+priv const DISPLAY_SYNC: u16 = 0
+priv const DISPLAY_GET_REGISTRY: u16 = 1
+priv const DISPLAY_ERROR: u16 = 0
+priv const REGISTRY_BIND: u16 = 0
+priv const REGISTRY_GLOBAL: u16 = 0
+priv const CALLBACK_DONE: u16 = 0
+priv const OUTPUT_MODE: u16 = 1
+priv const OUTPUT_MODE_CURRENT: u32 = 1
+priv const OUTPUT_VERSION: u32 = 2
+priv const HEADER_SIZE: u64 = 8
+priv const TIMEOUT_NS: u64 = 1_000_000_000
+priv const SO_PEERCRED: i32 = 17
+priv const SOL_SOCKET: i32 = 1
+priv const SUN_PATH_MAX: u64 = 108
+
+priv struct State {
+    next_id: u32
+    input: Vec<u8>
+    start: u64
+}
+
+priv struct Output {
+    object_id: u32
+    info: drac.DisplayInfo
+}
+
+priv struct ArgReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv struct Event {
+    object_id: u32
+    opcode: u16
+    args: ArgReader
+}
+
+priv fn ArgReader.uint32(mut r: ArgReader) -> Option<u32> {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 4 {
+        return .None
+    }
+    let value: u32 = std.bytes.load_u32_le(r.data.view_of(), r.pos)
+    r.pos += 4
+    .Some(value)
+}
+
+priv fn ArgReader.int32(mut r: ArgReader) -> Option<i32> {
+    match r.uint32() {
+        .Some(value) => .Some(value.to_i32()),
+        .None => .None,
+    }
+}
+
+priv fn ArgReader.string(mut r: ArgReader) -> Option<str> {
+    let length: u32 = match r.uint32() {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if length == 0 || r.pos > r.data.len() {
+        return .None
+    }
+    let length64: u64 = length.to_u64()
+    let padded: u64 = ((length64 + 3) / 4) * 4
+    if padded > r.data.len() - r.pos {
+        return .None
+    }
+    if r.data.view_of()[r.pos + length64 - 1] != 0 {
+        return .None
+    }
+    let bytes: [u8] = r.data.view_of()[r.pos..r.pos + length64 - 1]
+    let value: str = std.text.from_utf8_lossy(bytes)
+    r.pos += padded
+    .Some(value)
+}
+
+priv fn wait_for(fd: std.os.Fd, events: i16, deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail drac.Error.new(.Timeout, "Timed out waiting for the Wayland compositor")
+        }
+        let remaining_ns: u64 = deadline - now
+        let remaining_ms: u64 = (remaining_ns + 999_999) / 1_000_000
+        let timeout: i32 = if remaining_ms > 2_147_483_647 { 2_147_483_647 } else { remaining_ms.to_i32() }
+        let batch: std.os.PollBatch = std.os.poll_batch_fd(fd.borrow(), events)
+        let got: Option<i32> = try {
+            .Some(std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                .None
+            } else {
+                let err: std.os.Errno = std.os.Errno { code }
+                fail drac.Error.new(.IoError, "poll() on Wayland socket failed: ${err.message()}")
+            }
+        }
+        if got is .Some(ready) {
+            if ready > 0 {
+                return
+            }
+        }
+    }
+}
+
+priv fn send_bytes(fd: std.os.Fd, bytes: Vec<u8>, deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let total: u64 = bytes.len()
+    let data: [u8] = bytes.view_of()
+    loop (at: u64 = 0) {
+        if at >= total {
+            break
+        }
+        let chunk: [u8] = data[at..total]
+        let got: Option<u64> = try {
+            .Some(std.os.send(fd, chunk)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN {
+                .None
+            } else {
+                let err: std.os.Errno = std.os.Errno { code }
+                fail drac.Error.new(.IoError, "Failed to write to Wayland socket: ${err.message()}")
+            }
+        }
+        if got is .Some(sent) {
+            if sent > 0 {
+                continue(at + sent)
+            }
+        }
+        wait_for(fd, std.os.POLLOUT, deadline)?
+        continue(at)
+    }
+}
+
+priv fn fill(fd: std.os.Fd, mut state: State, mut chunk: [u8; 4096], deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    loop {
+        let got: Option<u64> = try {
+            .Some(std.os.recv(fd, mut chunk)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN {
+                .None
+            } else {
+                let err: std.os.Errno = std.os.Errno { code }
+                fail drac.Error.new(.IoError, "Failed to read from Wayland socket: ${err.message()}")
+            }
+        }
+        if got is .Some(received) {
+            if received == 0 {
+                fail drac.Error.new(.IoError, "Wayland compositor closed the connection")
+            }
+            let bytes: [u8] = chunk[0..received]
+            state.input.push_bytes(bytes)
+            return
+        }
+        wait_for(fd, std.os.POLLIN, deadline)?
+    }
+}
+
+priv fn read_event(fd: std.os.Fd, mut state: State, mut chunk: [u8; 4096], deadline: u64) -> Event needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    while state.input.len() - state.start < HEADER_SIZE {
+        fill(fd, mut state, mut chunk, deadline)?
+    }
+    let at: u64 = state.start
+    let header: (u32, u32) = {
+        let data: [u8] = state.input.view_of()
+        (std.bytes.load_u32_le(data, at), std.bytes.load_u32_le(data, at + 4))
+    }
+    let object_id: u32 = header.0
+    let size_and_opcode: u32 = header.1
+    let size: u64 = (size_and_opcode >> 16).to_u64()
+    let opcode: u16 = (size_and_opcode & 0xFFFF).to_u16()
+    if size < HEADER_SIZE || size % 4 != 0 {
+        fail drac.Error.new(.ParseError, "Malformed Wayland event (size ${size})")
+    }
+    while state.input.len() - state.start < size {
+        fill(fd, mut state, mut chunk, deadline)?
+    }
+    let event: Vec<u8> = state.input.slice(state.start, state.start + size)
+    state.start += size
+    if state.start == state.input.len() {
+        state.input.clear()
+        state.start = 0
+    }
+    Event { object_id, opcode, args: ArgReader { data: event, pos: HEADER_SIZE } }
+}
+
+priv fn fail_protocol_error(mut args: ArgReader) -> () fails { drac.Error } {
+    let _ = args.uint32()
+    let code: u32 = match args.uint32() {
+        .Some(value) => value,
+        .None => 0,
+    }
+    let message: str = match args.string() {
+        .Some(value) => value,
+        .None => "(no message)",
+    }
+    fail drac.Error.new(.ApiUnavailable, "Wayland protocol error ${code}: ${message}")
+}
+
+priv fn msg_begin(mut msg: Vec<u8>, object_id: u32, opcode: u16) {
+    msg.push_u32_le(object_id)
+    msg.push_u32_le(opcode.to_u32())
+}
+
+priv fn msg_uint32(mut msg: Vec<u8>, value: u32) {
+    msg.push_u32_le(value)
+}
+
+priv fn msg_string(mut msg: Vec<u8>, value: str) {
+    let length: u64 = value.len()
+    msg.push_u32_le((length + 1).to_u32())
+    msg.push_str(value)
+    msg.push_byte(0)
+    while msg.len() % 4 != 0 {
+        msg.push_byte(0)
+    }
+}
+
+priv fn msg_finish(mut msg: Vec<u8>, start: u64, opcode: u16) {
+    let size: u32 = (msg.len() - start).to_u32()
+    let word: u32 = opcode.to_u32() | (size << 16)
+    msg.put_u32_le(start + 4, word)
+}
+
+priv fn registry_roundtrip(fd: std.os.Fd, mut state: State, mut chunk: [u8; 4096], registry: u32, callback: u32, mut found: Vec<Output>, mut binds: Vec<u8>, limit: u64, deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    loop {
+        let event: Event = read_event(fd, mut state, mut chunk, deadline)?
+        if event.object_id == callback && event.opcode == CALLBACK_DONE {
+            return
+        }
+        if event.object_id == DISPLAY_ID {
+            if event.opcode == DISPLAY_ERROR {
+                fail_protocol_error(mut event.args)?
+            }
+            continue
+        }
+        if event.object_id == registry && event.opcode == REGISTRY_GLOBAL && found.len() < limit {
+            let args: ArgReader = event.args
+            let name: u32 = match args.uint32() {
+                .Some(value) => value,
+                .None => fail drac.Error.new(.ParseError, "Malformed wl_registry.global event"),
+            }
+            let interface: str = match args.string() {
+                .Some(value) => value,
+                .None => fail drac.Error.new(.ParseError, "Malformed wl_registry.global event"),
+            }
+            let version: u32 = match args.uint32() {
+                .Some(value) => value,
+                .None => fail drac.Error.new(.ParseError, "Malformed wl_registry.global event"),
+            }
+            if interface == "wl_output" {
+                let output_id: u32 = state.next_id
+                state.next_id += 1
+                let start: u64 = binds.len()
+                msg_begin(mut binds, registry, REGISTRY_BIND)
+                msg_uint32(mut binds, name)
+                msg_string(mut binds, "wl_output")
+                let bound: u32 = if version < OUTPUT_VERSION { version } else { OUTPUT_VERSION }
+                msg_uint32(mut binds, bound)
+                msg_uint32(mut binds, output_id)
+                msg_finish(mut binds, start, REGISTRY_BIND)
+                let primary: bool = found.is_empty()
+                found.push(Output { object_id: output_id, info: drac.DisplayInfo { id: name.to_u64(), width: 0, height: 0, refresh_hz: 0.0, is_primary: primary } })
+            }
+        }
+    }
+}
+
+priv fn modes_roundtrip(fd: std.os.Fd, mut state: State, mut chunk: [u8; 4096], callback: u32, mut found: Vec<Output>, deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    loop {
+        let event: Event = read_event(fd, mut state, mut chunk, deadline)?
+        if event.object_id == callback && event.opcode == CALLBACK_DONE {
+            return
+        }
+        if event.object_id == DISPLAY_ID {
+            if event.opcode == DISPLAY_ERROR {
+                fail_protocol_error(mut event.args)?
+            }
+            continue
+        }
+        let index: Option<u64> = .None
+        let i: u64 = 0
+        while i < found.len() {
+            if found[i].object_id == event.object_id {
+                index = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if index is .Some(at) && event.opcode == OUTPUT_MODE {
+            let args: ArgReader = event.args
+            let flags: u32 = match args.uint32() {
+                .Some(value) => value,
+                .None => fail drac.Error.new(.ParseError, "Malformed wl_output.mode event"),
+            }
+            let width: i32 = match args.int32() {
+                .Some(value) => value,
+                .None => fail drac.Error.new(.ParseError, "Malformed wl_output.mode event"),
+            }
+            let height: i32 = match args.int32() {
+                .Some(value) => value,
+                .None => fail drac.Error.new(.ParseError, "Malformed wl_output.mode event"),
+            }
+            let refresh: i32 = match args.int32() {
+                .Some(value) => value,
+                .None => fail drac.Error.new(.ParseError, "Malformed wl_output.mode event"),
+            }
+            if (flags & OUTPUT_MODE_CURRENT) != 0 {
+                let width64: u64 = if width > 0 { width.to_u64() } else { 0 }
+                let height64: u64 = if height > 0 { height.to_u64() } else { 0 }
+                let refresh_hz: f64 = if refresh > 0 { refresh.to_f64() / 1000.0 } else { 0.0 }
+                found[at].info.width = width64
+                found[at].info.height = height64
+                found[at].info.refresh_hz = refresh_hz
+            }
+        }
+    }
+}
+
+priv fn display_path() -> str needs { std.sys.Env } fails { drac.Error } {
+    let display: str = match std.sys.Env.var("WAYLAND_DISPLAY") {
+        .Some(value) => value,
+        .None => "wayland-0",
+    }
+    if std.text.starts_with(display, "/") {
+        return display
+    }
+    let runtime: str = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(value) => value,
+        .None => fail drac.Error.new(.ConfigurationError, "XDG_RUNTIME_DIR is not set, cannot locate the Wayland socket"),
+    }
+    let path: str = runtime
+    path.push("/")
+    path.push(display)
+    path
+}
+
+priv fn unix_address(path: str) -> std.os.SockAddrIn {
+    let raw: [u8] = path
+    let n: u64 = path.len()
+    let b0: u32 = if n > 0 { raw[0].to_u32() } else { 0 }
+    let b1: u32 = if n > 1 { raw[1].to_u32() } else { 0 }
+    let b2: u32 = if n > 2 { raw[2].to_u32() } else { 0 }
+    let b3: u32 = if n > 3 { raw[3].to_u32() } else { 0 }
+    let b4: u32 = if n > 4 { raw[4].to_u32() } else { 0 }
+    let b5: u32 = if n > 5 { raw[5].to_u32() } else { 0 }
+    let port: u16 = (b0 | (b1 << 8)).to_u16()
+    let addr: u32 = b2 | (b3 << 8) | (b4 << 16) | (b5 << 24)
+    let zero: [u8; 120] = [0; 120]
+    if n > 6 {
+        let count: u64 = n - 6
+        let src: [u8] = raw[6..n]
+        let _ = std.slice.copy_bytes(mut zero[0..count], src)
+    }
+    std.os.SockAddrIn { len: 1, family: 0, port, addr, zero }
+}
+
+priv fn open_display() -> std.os.Fd needs { std.sys.Env, std.os.Libc } fails { drac.Error } {
+    let path: str = display_path()?
+    if path.len() >= SUN_PATH_MAX {
+        fail drac.Error.new(.InvalidArgument, "Wayland socket path is too long: ${path}")
+    }
+    let sock: std.os.SockAddrIn = unix_address(path)
+    let ty: i32 = std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK
+    let raw: i32 = try {
+        std.os.Libc.socket(std.os.AF_UNIX, ty, 0)?
+    } catch {
+        std.os.Errno { code } => {
+            let err: std.os.Errno = std.os.Errno { code }
+            fail drac.Error.new(.IoError, "Failed to create socket: ${err.message()}")
+        }
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let connect_err: Option<i32> = try {
+        std.os.Libc.connect(raw, sock, (path.len() + 3).to_u32())?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if connect_err is .Some(code) {
+        std.os.close_quiet(move fd)
+        let err: std.os.Errno = std.os.Errno { code }
+        fail drac.Error.new(.ApiUnavailable, "Failed to connect to Wayland display '${path}': ${err.message()}")
+    }
+    fd
+}
+
+/// The compositor's executable name, from the owner of the Wayland socket.
+pub fn compositor() -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { drac.Error } {
+    let fd: std.os.Fd = open_display()?
+    defer std.os.close_quiet(move fd)
+    let raw: i32 = fd.borrow().raw_fd()
+    let value: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    let len: std.os.SockLen = std.os.SockLen { len: 12 }
+    let cred_err: Option<i32> = try {
+        std.os.Libc.getsockopt(raw, SOL_SOCKET, SO_PEERCRED, mut value, mut len)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if cred_err is .Some(_) {
+        fail drac.Error.new(.ApiUnavailable, "Failed to get socket credentials (SO_PEERCRED)")
+    }
+    let pid: i32 = std.os.SockValue.load_u32_le(value, 0).to_i32()
+    let link_path: str = "/proc/${pid}/exe"
+    let exe_path: str = try {
+        std.sys.Fs.read_link(link_path)?
+    } catch {
+        std.sys.IoError { .. } => fail drac.Error.new(.IoError, "Failed to read link '${link_path}'"),
+    }
+    let n: u64 = exe_path.len()
+    let end: u64 = n
+    while end > 0 && exe_path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        fail drac.Error.new(.ParseError, "Failed to get compositor name from path")
+    }
+    let start: u64 = end
+    while start > 0 && exe_path.byte(start - 1) != '/' {
+        start -= 1
+    }
+    let name: str = exe_path[start..end].clone()
+    if name.is_empty() || name == "." || name == "/" {
+        fail drac.Error.new(.ParseError, "Failed to get compositor name from path")
+    }
+    if name.len() > 9 && name.byte(0) == '.' && std.text.ends_with(name, "-wrapped") {
+        let cleaned: str = name[1..name.len() - 8].clone()
+        if cleaned.is_empty() {
+            fail drac.Error.new(.ParseError, "Compositor name invalid after heuristic")
+        }
+        name = cleaned
+    }
+    // KWin's launcher owns the socket.
+    if name == "kwin_wayland_wrapper" { return "kwin_wayland" }
+    name
+}
+
+/// Every output the compositor advertises, in order; the first is primary.
+pub fn outputs() -> Vec<drac.DisplayInfo> needs { std.sys.Env, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    outputs_limit(std.u64.MAX)?
+}
+
+/// The first `limit` outputs the compositor advertises.
+pub fn outputs_limit(limit: u64) -> Vec<drac.DisplayInfo> needs { std.sys.Env, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let fd: std.os.Fd = open_display()?
+    defer std.os.close_quiet(move fd)
+    let deadline: u64 = std.sys.Clock.now() + TIMEOUT_NS
+    let state: State = State { next_id: DISPLAY_ID + 1, input: Vec.with_capacity(4096), start: 0 }
+    let registry: u32 = state.next_id
+    state.next_id += 1
+    let callback1: u32 = state.next_id
+    state.next_id += 1
+    let request: Vec<u8> = Vec.with_capacity(64)
+    let first_start: u64 = request.len()
+    msg_begin(mut request, DISPLAY_ID, DISPLAY_GET_REGISTRY)
+    msg_uint32(mut request, registry)
+    msg_finish(mut request, first_start, DISPLAY_GET_REGISTRY)
+    let second_start: u64 = request.len()
+    msg_begin(mut request, DISPLAY_ID, DISPLAY_SYNC)
+    msg_uint32(mut request, callback1)
+    msg_finish(mut request, second_start, DISPLAY_SYNC)
+    send_bytes(fd, request, deadline)?
+    let found: Vec<Output> = Vec.new()
+    let binds: Vec<u8> = Vec.with_capacity(128)
+    let chunk: [u8; 4096] = [0; 4096]
+    registry_roundtrip(fd, mut state, mut chunk, registry, callback1, mut found, mut binds, limit, deadline)?
+    let callback2: u32 = state.next_id
+    state.next_id += 1
+    let sync_start: u64 = binds.len()
+    msg_begin(mut binds, DISPLAY_ID, DISPLAY_SYNC)
+    msg_uint32(mut binds, callback2)
+    msg_finish(mut binds, sync_start, DISPLAY_SYNC)
+    send_bytes(fd, binds, deadline)?
+    modes_roundtrip(fd, mut state, mut chunk, callback2, mut found, deadline)?
+    let displays: Vec<drac.DisplayInfo> = Vec.with_capacity(found.len())
+    for i in 0..found.len() {
+        displays.push(found[i].info.clone())
+    }
+    displays
+}

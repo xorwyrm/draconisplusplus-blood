@@ -1,0 +1,244 @@
+namespace draconis.args
+
+priv fn run_of(args: Vec<str>) -> Options fails { drac.Error } {
+    match parse(args)? {
+        .Run(o) => o,
+        .Print(_) => fail drac.Error.new(.Other, "expected run"),
+    }
+}
+
+priv fn print_of(args: Vec<str>) -> str fails { drac.Error } {
+    match parse(args)? {
+        .Print(s) => s,
+        .Run(_) => fail drac.Error.new(.Other, "expected print"),
+    }
+}
+
+priv fn err_of(args: Vec<str>) -> (drac.Code, str) {
+    try {
+        let _ = parse(args)?
+        (.Other, "")
+    } catch { drac.Error { code, message } => (code, message) }
+}
+
+test "flag" {
+    let verbose = run_of(["--verbose"])?
+    assert verbose.log_level is .Debug
+    let short = run_of(["-V"])?
+    assert short.log_level is .Debug
+}
+
+test "value" {
+    let opts = run_of(["--format", "json"])?
+    assert opts.format == "json"
+}
+
+test "integer conversion" {
+    let opts = run_of(["--width", "42"])?
+    assert opts.width == .Some(42)
+}
+
+test "default values" {
+    let opts = run_of([])?
+    assert opts.log_level is .Info
+    assert !opts.doctor
+    assert !opts.benchmark
+    assert !opts.list_plugins
+    assert opts.plugin_info == ""
+    assert !opts.clear_cache
+    assert !opts.ignore_cache
+    assert !opts.no_ascii
+    assert opts.format == ""
+    assert opts.compact == ""
+    assert opts.width == .None
+    assert opts.language == ""
+    assert opts.logo_path == ""
+    assert opts.logo_protocol == ""
+    assert opts.logo_width == 0
+    assert opts.logo_height == 0
+    assert !opts.show_config_path
+    assert opts.completions == ""
+    assert opts.refresh_plugin == ""
+}
+
+test "missing value" {
+    let (code, msg) = err_of(["--width"])
+    assert code is .InvalidArgument
+    assert msg == "Argument --width requires a value"
+    let (short_code, short_msg) = err_of(["-l"])
+    assert short_code is .InvalidArgument
+    assert short_msg == "Argument -l requires a value"
+}
+
+test "unknown argument" {
+    let (code, msg) = err_of(["--unknown"])
+    assert code is .InvalidArgument
+    assert msg == "Unknown argument: --unknown"
+    let (positional_code, positional_msg) = err_of(["file.txt"])
+    assert positional_code is .InvalidArgument
+    assert positional_msg == "Unknown argument: file.txt"
+}
+
+test "equals form is rejected like the C++ parser" {
+    let (code, msg) = err_of(["--width=120"])
+    assert code is .InvalidArgument
+    assert msg == "Unknown argument: --width=120"
+    let (log_code, log_msg) = err_of(["-l=debug"])
+    assert log_code is .InvalidArgument
+    assert log_msg == "Unknown argument: -l=debug"
+}
+
+test "help action" {
+    let help = print_of(["--help"])?
+    assert help.starts_with("Usage: draconis++ ")
+    assert help.ends_with("Generate shell completion script. Supported shells: bash, zsh, fish, powershell.\n\n")
+    let short = print_of(["-h"])?
+    assert short == help
+}
+
+test "version action" {
+    let version = print_of(["--version"])?
+    assert version == "draconis++ 0.1.0 (blood)\n"
+    let short = print_of(["-v"])?
+    assert short == version
+    assert version_text() == "draconis++ 0.1.0 (blood)"
+}
+
+test "aliases and last value wins" {
+    let a = run_of(["-d", "--doctor", "-l", "error", "--log-level", "warn"])?
+    assert a.doctor
+    assert a.log_level is .Warn
+    let b = run_of(["--width", "5", "--width", "10"])?
+    assert b.width == .Some(10)
+    let c = run_of(["--lang", "a", "--lang", "b"])?
+    assert c.language == "b"
+}
+
+test "log level choices are case-insensitive and validated" {
+    let upper = run_of(["--log-level", "WARN"])?
+    assert upper.log_level is .Warn
+    let mixed = run_of(["-l", "DeBuG"])?
+    assert mixed.log_level is .Debug
+    let (code, msg) = err_of(["--log-level", "nope"])
+    assert code is .InvalidArgument
+    assert msg == "Invalid value 'nope' for argument '-l'. Allowed values: trace, debug, info, warn, error"
+    let (spaced_code, spaced_msg) = err_of(["--log-level", " info "])
+    assert spaced_code is .InvalidArgument
+    assert spaced_msg == "Invalid value ' info ' for argument '-l'. Allowed values: trace, debug, info, warn, error"
+}
+
+test "verbose overrides log level after validation" {
+    let a = run_of(["-l", "error", "-V"])?
+    assert a.log_level is .Debug
+    let b = run_of(["-V", "-l", "trace"])?
+    assert b.log_level is .Debug
+    let (code, msg) = err_of(["-V", "-l", "nope"])
+    assert code is .InvalidArgument
+    assert msg == "Invalid value 'nope' for argument '-l'. Allowed values: trace, debug, info, warn, error"
+}
+
+test "width and logo dimensions" {
+    let negative_width = run_of(["--width", "-5"])?
+    assert negative_width.width == .None
+    let zero_width = run_of(["--width", "0"])?
+    assert zero_width.width == .Some(0)
+    let negative_logo = run_of(["--logo-width", "-5", "--logo-height", "-7"])?
+    assert negative_logo.logo_width == 0
+    assert negative_logo.logo_height == 0
+    let positive_logo = run_of(["--logo-width", "120", "--logo-height", "80"])?
+    assert positive_logo.logo_width == 120
+    assert positive_logo.logo_height == 80
+}
+
+test "integer options take whole integers" {
+    assert run_of(["--width", " 42"])?.width == .Some(42)
+    assert run_of(["--width", "+5"])?.width == .Some(5)
+    for junk in ["12abc", "0x10", "1.5"] {
+        let (junk_code, junk_msg) = err_of(["--width", junk.clone()])
+        assert junk_code is .InvalidArgument
+        assert junk_msg == "Failed to parse '$junk' as integer for argument '--width'"
+    }
+    assert run_of(["--width", "2147483647"])?.width == .Some(2147483647)
+    assert run_of(["--width", "-2147483648"])?.width == .None
+    let (code, msg) = err_of(["--width", "abc"])
+    assert code is .InvalidArgument
+    assert msg == "Failed to parse 'abc' as integer for argument '--width'"
+    let (empty_code, empty_msg) = err_of(["--width", ""])
+    assert empty_code is .InvalidArgument
+    assert empty_msg == "Failed to parse '' as integer for argument '--width'"
+    let (high_code, high_msg) = err_of(["--width", "2147483648"])
+    assert high_code is .InvalidArgument
+    assert high_msg == "Failed to parse '2147483648' as integer for argument '--width'"
+    let (low_code, low_msg) = err_of(["--width", "-2147483649"])
+    assert low_code is .InvalidArgument
+    assert low_msg == "Failed to parse '-2147483649' as integer for argument '--width'"
+    let (logo_code, logo_msg) = err_of(["--logo-width", "x"])
+    assert logo_code is .InvalidArgument
+    assert logo_msg == "Failed to parse 'x' as integer for argument '--logo-width'"
+    let (height_code, height_msg) = err_of(["--logo-height", "x"])
+    assert height_code is .InvalidArgument
+    assert height_msg == "Failed to parse 'x' as integer for argument '--logo-height'"
+}
+
+test "all options bind" {
+    let opts = run_of([
+        "-d", "--benchmark", "--list-plugins", "--plugin-info", "weather",
+        "--clear-cache", "--ignore-cache", "--no-ascii", "--lang", "es",
+        "--format", "json", "--compact", "{host}", "--logo-path", "/tmp/logo.gif",
+        "--logo-protocol", "Iterm2", "--logo-width", "200", "--logo-height", "150",
+        "--show-config-path", "--generate-completions", "bash", "--width", "100",
+        "-l", "warn",
+    ])?
+    assert opts.doctor
+    assert opts.benchmark
+    assert opts.list_plugins
+    assert opts.plugin_info == "weather"
+    assert opts.clear_cache
+    assert opts.ignore_cache
+    assert opts.no_ascii
+    assert opts.language == "es"
+    assert opts.format == "json"
+    assert opts.compact == "{host}"
+    assert opts.logo_path == "/tmp/logo.gif"
+    assert opts.logo_protocol == "Iterm2"
+    assert opts.logo_width == 200
+    assert opts.logo_height == 150
+    assert opts.show_config_path
+    assert opts.completions == "bash"
+    assert opts.width == .Some(100)
+    assert opts.log_level is .Warn
+}
+
+test "values are consumed even when they look like flags" {
+    let opts = run_of(["--lang", "--doctor"])?
+    assert opts.language == "--doctor"
+    assert !opts.doctor
+}
+
+test "first help or version token wins" {
+    let help_first = print_of(["--help", "--nope"])?
+    assert help_first.starts_with("Usage: draconis++ ")
+    let version_first = print_of(["-v", "-h"])?
+    assert version_first == "draconis++ 0.1.0 (blood)\n"
+    let help_over_version = print_of(["-h", "-v"])?
+    assert help_over_version.starts_with("Usage: draconis++ ")
+    let (code, msg) = err_of(["--nope", "--help"])
+    assert code is .InvalidArgument
+    assert msg == "Unknown argument: --nope"
+    let (value_code, value_msg) = err_of(["--width", "abc", "--help"])
+    assert value_code is .InvalidArgument
+    assert value_msg == "Failed to parse 'abc' as integer for argument '--width'"
+}
+
+test "hidden refresh plugin takes exactly two arguments" {
+    let opts = run_of(["--refresh-plugin", "weather"])?
+    assert opts.refresh_plugin == "weather"
+    let (code, msg) = err_of(["--refresh-plugin"])
+    assert code is .InvalidArgument
+    assert msg == "Unknown argument: --refresh-plugin"
+    let (extra_code, extra_msg) = err_of(["--refresh-plugin", "a", "b"])
+    assert extra_code is .InvalidArgument
+    assert extra_msg == "Unknown argument: --refresh-plugin"
+    let opts_with_flag = run_of(["--refresh-plugin", "-h"])?
+    assert opts_with_flag.refresh_plugin == "-h"
+}

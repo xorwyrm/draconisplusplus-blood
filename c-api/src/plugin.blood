@@ -1,0 +1,620 @@
+/// Plugin discovery, loading, lifecycle and field conversion for `draconis_c.h`.
+namespace draconis_c
+
+priv fn empty_info_list() -> DracPluginInfoList {
+    DracPluginInfoList { items: std.ffi.MutPtr.null<DracPluginInfo>(), count: 0 }
+}
+
+priv fn empty_field_list() -> DracPluginFieldList {
+    DracPluginFieldList { items: std.ffi.MutPtr.null<DracPluginField>(), count: 0 }
+}
+
+/// The boxed handle behind a `DracPlugin*`, or `0` for NULL.
+priv fn plugin_handle(plugin: std.Option<std.ffi.MutPtr<()>>) -> u64 needs { Shim } {
+    if plugin is .Some(p) {
+        Shim.ptr_value(p)
+    } else {
+        0
+    }
+}
+
+priv fn box_handle(move handle: drac.host.Handle) -> std.ffi.MutPtr<()> needs { Shim } {
+    match std.hot.try_box_new_shared<drac.host.Handle>(move handle) {
+        .Ok(boxed) => Shim.ptr_new(boxed),
+        .Err(_) => std.ffi.MutPtr.null<()>(),
+    }
+}
+
+/// Runs `run` on the plugin instance under the C API lock; `None` when the plugin is NULL or gone.
+priv fn with_plugin<T>(
+    plugin: std.Option<std.ffi.MutPtr<()>>,
+    run: (mut drac.host.Handle) -> T,
+) -> std.Option<T> needs { Shim, drac.Rt } {
+    let handle = plugin_handle(plugin)
+    if handle == 0 {
+        return .None
+    }
+    Shim.lock()
+    defer Shim.unlock()
+    let .Some(h) = std.hot.try_box_take<drac.host.Handle>(handle) else {
+        return .None
+    }
+    let value = run(mut h)
+    let _ = std.hot.try_box_put<drac.host.Handle>(handle, move h)
+    .Some(value)
+}
+
+/// Takes the plugin and cache manager, runs `run` with both, and maps its outcome to a C error code.
+priv fn with_plugin_cache(
+    plugin: std.Option<std.ffi.MutPtr<()>>,
+    cache: std.Option<std.ffi.MutPtr<()>>,
+    run: (mut drac.host.Handle, mut drac.cache.Cache) -> Result<(), drac.Error>,
+) -> i32 needs { Shim, drac.Rt, std.Unsafe } {
+    let plugin_box = plugin_handle(plugin)
+    let .Some(c) = cache else {
+        return DRAC_ERROR_INVALID_ARGUMENT
+    }
+    let cache_box = Shim.ptr_value(c)
+    if plugin_box == 0 || cache_box == 0 {
+        return DRAC_ERROR_INVALID_ARGUMENT
+    }
+    Shim.lock()
+    defer Shim.unlock()
+    let .Some(h) = std.hot.try_box_take<drac.host.Handle>(plugin_box) else {
+        return DRAC_ERROR_INVALID_ARGUMENT
+    }
+    let .Some(state) = std.hot.try_box_take<CacheState>(cache_box) else {
+        let _ = std.hot.try_box_put<drac.host.Handle>(plugin_box, move h)
+        return DRAC_ERROR_INVALID_ARGUMENT
+    }
+    let result = run(mut h, mut state.cache)
+    let _ = std.hot.try_box_put<CacheState>(cache_box, move state)
+    let _ = std.hot.try_box_put<drac.host.Handle>(plugin_box, move h)
+    match result {
+        .Ok(_) => DRAC_SUCCESS,
+        .Err(err) => error_code(err),
+    }
+}
+
+priv fn add_stored_paths(mut manager: drac.host.Manager) needs { Shim } {
+    let count = Shim.path_count()
+    let i: u64 = 0
+    while i < count {
+        let cstr = Shim.path_at(i)
+        let text: Option<str> = try {
+            Option.Some(cstr.to_str()?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        if text is .Some(path) {
+            if !path.is_empty() {
+                manager.add_search_path(path)
+            }
+        }
+        i += 1
+    }
+}
+
+/// The process-wide manager handle, created on first use.
+priv fn ensure_manager() -> u64 needs { Shim } {
+    let handle = Shim.global_get()
+    if handle != 0 {
+        return handle
+    }
+    let manager = drac.host.Manager.new(drac.host.Options {})
+    add_stored_paths(mut manager)
+    match std.hot.try_box_new_shared<drac.host.Manager>(move manager) {
+        .Ok(created) => {
+            Shim.global_set(created)
+            created
+        },
+        .Err(_) => 0,
+    }
+}
+
+priv fn file_stem(path: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' || std.os.target() is .Windows && path.byte(i) == '\\' {
+            start = i + 1
+        }
+        i += 1
+    }
+    let dot = path.len()
+    let j = start
+    while j < path.len() {
+        if path.byte(j) == '.' {
+            dot = j
+        }
+        j += 1
+    }
+    if dot > start {
+        path[start..dot].clone()
+    } else {
+        path[start..path.len()].clone()
+    }
+}
+
+priv fn build_fields(entries: [drac.FieldEntry]) -> (u64, bool) needs { Shim } {
+    let count = entries.len()
+    if count == 0 {
+        return (0, true)
+    }
+    let addr = Shim.alloc(count * std.mem.size_of<DracPluginField>())
+    if addr == 0 {
+        return (0, false)
+    }
+    let index: u64 = 0
+    for entry in entries {
+        let key = Shim.dup(entry.key)
+        if key == 0 {
+            Shim.free_fields(addr, index)
+            return (0, false)
+        }
+        if !fill_field_at(addr, index, key, entry.value) {
+            Shim.free(key)
+            Shim.free_fields(addr, index)
+            return (0, false)
+        }
+        index += 1
+    }
+    (addr, true)
+}
+
+priv fn fill_field_at(items_addr: u64, index: u64, key: u64, value: drac.Field) -> bool needs { Shim } {
+    match value {
+        .Bool(b) => {
+            Shim.set_field_bool(items_addr, index, key, b)
+            true
+        },
+        .Int(i) => {
+            Shim.set_field_i64(items_addr, index, key, i)
+            true
+        },
+        .UInt(u) => {
+            Shim.set_field_u64(items_addr, index, key, u)
+            true
+        },
+        .Float(f) => {
+            Shim.set_field_f64(items_addr, index, key, f)
+            true
+        },
+        .Text(t) => {
+            let s = Shim.dup(t)
+            if s == 0 {
+                return false
+            }
+            Shim.set_field_string(items_addr, index, key, s)
+            true
+        },
+        .List(items) => {
+            let (vals_addr, ok) = build_values(items)
+            if !ok {
+                return false
+            }
+            Shim.set_field_array(items_addr, index, key, vals_addr, items.len())
+            true
+        },
+        .Object(entries) => {
+            let (sub_addr, ok) = build_fields(entries)
+            if !ok {
+                return false
+            }
+            Shim.set_field_object(items_addr, index, key, sub_addr, entries.len())
+            true
+        },
+    }
+}
+
+priv fn build_values(items: [drac.Field]) -> (u64, bool) needs { Shim } {
+    let count = items.len()
+    if count == 0 {
+        return (0, true)
+    }
+    let addr = Shim.alloc(count * std.mem.size_of<DracPluginFieldValue>())
+    if addr == 0 {
+        return (0, false)
+    }
+    let index: u64 = 0
+    for item in items {
+        if !fill_value_at(addr, index, item) {
+            Shim.free_values(addr, index)
+            return (0, false)
+        }
+        index += 1
+    }
+    (addr, true)
+}
+
+priv fn fill_value_at(values_addr: u64, index: u64, value: drac.Field) -> bool needs { Shim } {
+    let addr = values_addr + index * std.mem.size_of<DracPluginFieldValue>()
+    match value {
+        .Bool(b) => {
+            Shim.value_bool(addr, b)
+            true
+        },
+        .Int(i) => {
+            Shim.value_i64(addr, i)
+            true
+        },
+        .UInt(u) => {
+            Shim.value_u64(addr, u)
+            true
+        },
+        .Float(f) => {
+            Shim.value_f64(addr, f)
+            true
+        },
+        .Text(t) => {
+            let s = Shim.dup(t)
+            if s == 0 {
+                return false
+            }
+            Shim.value_string(addr, s)
+            true
+        },
+        .List(items) => {
+            let (sub_addr, ok) = build_values(items)
+            if !ok {
+                return false
+            }
+            Shim.value_array(addr, sub_addr, items.len())
+            true
+        },
+        .Object(entries) => {
+            let (sub_addr, ok) = build_fields(entries)
+            if !ok {
+                return false
+            }
+            Shim.value_object(addr, sub_addr, entries.len())
+            true
+        },
+    }
+}
+
+priv fn fields_to_c(entries: Vec<drac.FieldEntry>) -> DracPluginFieldList needs { Shim, std.Unsafe } {
+    let count = entries.len()
+    let (addr, ok) = build_fields(entries)
+    if !ok {
+        return empty_field_list()
+    }
+    DracPluginFieldList { items: mut_ptr<DracPluginField>(addr), count }
+}
+
+priv fn build_plugin_info_list(manager: drac.host.Manager, names: Vec<str>) -> DracPluginInfoList needs { drac.Rt, Shim, std.Unsafe } {
+    let empty = empty_info_list()
+    let count = names.len()
+    if count == 0 {
+        return empty
+    }
+    let addr = Shim.alloc(count * std.mem.size_of<DracPluginInfo>())
+    if addr == 0 {
+        return empty
+    }
+    let items = mut_ptr<DracPluginInfo>(addr)
+    let index: u64 = 0
+    for name in names {
+        let name_addr = Shim.dup(name)
+        if name_addr == 0 {
+            Shim.free_plugin_info_items(addr, index)
+            return empty
+        }
+        let version_addr: u64 = 0
+        let author_addr: u64 = 0
+        let description_addr: u64 = 0
+        let metadata: Option<drac.PluginMeta> = try {
+            Option.Some(manager.metadata(name)?)
+        } catch {
+            drac.Error { .. } => Option.None,
+        }
+        if metadata is .Some(meta) {
+            version_addr = Shim.dup(meta.version)
+            author_addr = Shim.dup(meta.author)
+            description_addr = Shim.dup(meta.description)
+            if version_addr == 0 || author_addr == 0 || description_addr == 0 {
+                Shim.free(name_addr)
+                Shim.free(version_addr)
+                Shim.free(author_addr)
+                Shim.free(description_addr)
+                Shim.free_plugin_info_items(addr, index)
+                return empty
+            }
+        }
+        items.write_at(index, DracPluginInfo {
+            name: mut_ptr<u8>(name_addr),
+            version: mut_ptr<u8>(version_addr),
+            author: mut_ptr<u8>(author_addr),
+            description: mut_ptr<u8>(description_addr),
+        })
+        index += 1
+    }
+    DracPluginInfoList { items, count }
+}
+
+@export("DracInitStaticPlugins")
+pub fn drac_init_static_plugins() -> u64 {
+    drac.host.STATIC_PLUGINS.len()
+}
+
+@export("DracInitPluginManager")
+pub fn drac_init_plugin_manager() {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        Shim.lock()
+        defer Shim.unlock()
+        let handle = ensure_manager()
+        if handle == 0 {
+            return
+        }
+        let .Some(manager) = std.hot.try_box_take<drac.host.Manager>(handle) else {
+            return
+        }
+        let cache = drac.cache.Cache.open(false)
+        match try { manager.initialize(mut cache)? } {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        let _ = std.hot.try_box_put<drac.host.Manager>(handle, move manager)
+    }
+}
+
+@export("DracShutdownPluginManager")
+pub fn drac_shutdown_plugin_manager() {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        Shim.lock()
+        defer Shim.unlock()
+        let handle = Shim.global_get()
+        if handle == 0 {
+            return
+        }
+        match std.hot.try_box_into_inner<drac.host.Manager>(handle) {
+            .Some(manager) => manager.shutdown(),
+            .None => {},
+        }
+        Shim.global_set(0)
+    }
+}
+
+@export("DracAddPluginSearchPath")
+pub fn drac_add_plugin_search_path(path: std.Option<std.ffi.CStr>) {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(cstr) = path else {
+            return
+        }
+        let text = cstr.to_str() catch {
+            std.Malformed { .. } => return,
+        }
+        Shim.lock()
+        defer Shim.unlock()
+        Shim.path_add(text)
+        let handle = Shim.global_get()
+        if handle == 0 {
+            return
+        }
+        let .Some(manager) = std.hot.try_box_take<drac.host.Manager>(handle) else {
+            return
+        }
+        manager.add_search_path(text)
+        let _ = std.hot.try_box_put<drac.host.Manager>(handle, move manager)
+    }
+}
+
+@export("DracDiscoverPlugins")
+pub fn drac_discover_plugins() -> DracPluginInfoList {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        Shim.lock()
+        defer Shim.unlock()
+        let handle = ensure_manager()
+        if handle == 0 {
+            return empty_info_list()
+        }
+        let .Some(manager) = std.hot.try_box_take<drac.host.Manager>(handle) else {
+            return empty_info_list()
+        }
+        let cache = drac.cache.Cache.open(false)
+        let ready: bool = try {
+            manager.initialize(mut cache)?
+            manager.scan()?
+            true
+        } catch {
+            drac.Error { .. } => false,
+        }
+        let list = if ready {
+            build_plugin_info_list(manager, manager.list_discovered())
+        } else {
+            empty_info_list()
+        }
+        let _ = std.hot.try_box_put<drac.host.Manager>(handle, move manager)
+        list
+    }
+}
+
+@export("DracLoadPlugin")
+pub fn drac_load_plugin(plugin_id: std.Option<std.ffi.CStr>) -> std.ffi.MutPtr<()> {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(cstr) = plugin_id else {
+            return std.ffi.MutPtr.null<()>()
+        }
+        let id = cstr.to_str() catch {
+            std.Malformed { .. } => return std.ffi.MutPtr.null<()>(),
+        }
+        Shim.lock()
+        defer Shim.unlock()
+        let handle = ensure_manager()
+        if handle == 0 {
+            return std.ffi.MutPtr.null<()>()
+        }
+        let .Some(manager) = std.hot.try_box_take<drac.host.Manager>(handle) else {
+            return std.ffi.MutPtr.null<()>()
+        }
+        let cache = drac.cache.Cache.open(false)
+        let _: bool = try {
+            manager.initialize(mut cache)?
+            true
+        } catch {
+            drac.Error { .. } => false,
+        }
+        let paths = manager.search_paths()
+        let opened: Option<drac.host.Handle> = try {
+            Option.Some(drac.host.Handle.open(id, .None, paths)?)
+        } catch {
+            drac.Error { .. } => Option.None,
+        }
+        let _ = std.hot.try_box_put<drac.host.Manager>(handle, move manager)
+        let .Some(plugin) = opened else {
+            return std.ffi.MutPtr.null<()>()
+        }
+        box_handle(move plugin)
+    }
+}
+
+@export("DracLoadPluginFromPath")
+pub fn drac_load_plugin_from_path(path: std.Option<std.ffi.CStr>) -> std.ffi.MutPtr<()> {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(cstr) = path else {
+            return std.ffi.MutPtr.null<()>()
+        }
+        let text = cstr.to_str() catch {
+            std.Malformed { .. } => return std.ffi.MutPtr.null<()>(),
+        }
+        if text.is_empty() {
+            return std.ffi.MutPtr.null<()>()
+        }
+        let name = file_stem(text)
+        Shim.lock()
+        defer Shim.unlock()
+        let opened: Option<drac.host.Handle> = try {
+            Option.Some(drac.host.Handle.open(name, .Some(text.clone()), [])?)
+        } catch {
+            drac.Error { .. } => Option.None,
+        }
+        let .Some(plugin) = opened else {
+            return std.ffi.MutPtr.null<()>()
+        }
+        box_handle(move plugin)
+    }
+}
+
+@export("DracUnloadPlugin")
+pub fn drac_unload_plugin(plugin: std.Option<std.ffi.MutPtr<()>>) {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let .Some(p) = plugin else {
+            return
+        }
+        let handle = Shim.ptr_value(p)
+        if handle == 0 {
+            return
+        }
+        Shim.lock()
+        defer Shim.unlock()
+        match std.hot.try_box_into_inner<drac.host.Handle>(handle) {
+            .Some(h) => h.close(),
+            .None => {},
+        }
+    }
+}
+
+@export("DracPluginInitialize")
+pub fn drac_plugin_initialize(
+    plugin: std.Option<std.ffi.MutPtr<()>>,
+    cache: std.Option<std.ffi.MutPtr<()>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        with_plugin_cache(plugin, cache, { mut h, mut c => try { h.initialize(drac.plugin.Context.standard(), mut c)? } })
+    }
+}
+
+@export("DracPluginSetConfig")
+pub fn drac_plugin_set_config(
+    plugin: std.Option<std.ffi.MutPtr<()>>,
+    toml_config: std.Option<std.ffi.CStr>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let handle = plugin_handle(plugin)
+        if handle == 0 {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        let .Some(cstr) = toml_config else {
+            return DRAC_SUCCESS
+        }
+        let text = cstr.to_str() catch {
+            std.Malformed { .. } => return DRAC_ERROR_INVALID_ARGUMENT,
+        }
+        Shim.lock()
+        defer Shim.unlock()
+        let .Some(h) = std.hot.try_box_take<drac.host.Handle>(handle) else {
+            return DRAC_ERROR_INVALID_ARGUMENT
+        }
+        let result: Result<(), drac.Error> = try { h.set_config(text)? }
+        let _ = std.hot.try_box_put<drac.host.Handle>(handle, move h)
+        match result {
+            .Ok(_) => DRAC_SUCCESS,
+            .Err(err) => error_code(err),
+        }
+    }
+}
+
+@export("DracPluginIsEnabled")
+pub fn drac_plugin_is_enabled(plugin: std.Option<std.ffi.MutPtr<()>>) -> bool {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        with_plugin(plugin, { h => h.is_enabled() }) ?? false
+    }
+}
+
+@export("DracPluginIsReady")
+pub fn drac_plugin_is_ready(plugin: std.Option<std.ffi.MutPtr<()>>) -> bool {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        with_plugin(plugin, { h => h.is_ready() }) ?? false
+    }
+}
+
+@export("DracPluginCollectData")
+pub fn drac_plugin_collect_data(
+    plugin: std.Option<std.ffi.MutPtr<()>>,
+    cache: std.Option<std.ffi.MutPtr<()>>,
+) -> i32 {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        with_plugin_cache(plugin, cache, { mut h, mut c => try { h.collect(mut c)? } })
+    }
+}
+
+@export("DracPluginGetFields")
+pub fn drac_plugin_get_fields(plugin: std.Option<std.ffi.MutPtr<()>>) -> DracPluginFieldList {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        match with_plugin(plugin, { h => h.fields() }) {
+            .Some(entries) => fields_to_c(entries),
+            .None => empty_field_list(),
+        }
+    }
+}
+
+@export("DracPluginGetLastError")
+pub fn drac_plugin_get_last_error(plugin: std.Option<std.ffi.MutPtr<()>>) -> std.ffi.MutPtr<u8> {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        match with_plugin(plugin, { h => h.last_error() }) {
+            .Some(error) => match error {
+                .Some(message) => mut_ptr<u8>(Shim.dup(message)),
+                .None => std.ffi.MutPtr.null<u8>(),
+            },
+            .None => std.ffi.MutPtr.null<u8>(),
+        }
+    }
+}
+
+@export("DracFreePluginInfoList")
+pub fn drac_free_plugin_info_list(list: std.Option<std.ffi.MutPtr<DracPluginInfoList>>) {
+    provide { Shim } {
+        if list is .Some(p) {
+            Shim.free_plugin_info_list(p.raw())
+        }
+    }
+}
+
+@export("DracFreePluginFieldList")
+pub fn drac_free_plugin_field_list(list: std.Option<std.ffi.MutPtr<DracPluginFieldList>>) {
+    provide { Shim } {
+        if list is .Some(p) {
+            Shim.free_plugin_field_list(p.raw())
+        }
+    }
+}

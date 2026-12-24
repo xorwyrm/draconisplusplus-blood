@@ -1,0 +1,50 @@
+/// Compiles a `config.toml` into the program, through the hidden option
+/// `--bake-config CONFIG core/src/CLI/baked.blood`. `none` for CONFIG goes back to reading the file.
+namespace draconis.bake
+
+priv fn number(value: Option<u32>) -> str {
+    if value is .Some(n) { ".Some($n)" } else { ".None" }
+}
+
+/// The source of `core/src/CLI/baked.blood` for `cfg`.
+priv fn source(cfg: draconis.config.Config) -> str needs { std.Log } {
+    let out = "    draconis.config.Config {\n"
+    out.push("        name: ${drac.plugin.literal(cfg.name)}\n        language: ${drac.plugin.source_of(cfg.language)}\n")
+    out.push("        logo: draconis.config.Logo { path: ${drac.plugin.source_of(cfg.logo.path)}, protocol: ${drac.plugin.variant_of("${cfg.logo.protocol}")}, width: ${number(cfg.logo.width)}, height: ${number(cfg.logo.height)} }\n")
+    out.push("        responsive: ${cfg.responsive}\n        max_width: ${cfg.max_width}\n        layout: [\n")
+    for group in cfg.layout {
+        out.push("            draconis.config.LayoutGroup { name: ${drac.plugin.literal(group.name)}, rows: [\n")
+        for row in group.rows {
+            out.push("                draconis.config.LayoutRow { key: ${drac.plugin.literal(row.key)}, label: ${drac.plugin.source_of(row.label)}, icon: ${drac.plugin.source_of(row.icon)}, color: ${drac.plugin.variant_of("${row.color}")}, auto_wrap: ${row.auto_wrap} },\n")
+        }
+        out.push("            ] },\n")
+    }
+    out.push("        ]\n        packages: [")
+    for manager in cfg.packages { out.push("${drac.plugin.variant_of("$manager")}, ") }
+    out.push("]\n        plugins_enabled: ${cfg.plugins_enabled}\n        plugins_auto_load: [")
+    for name in cfg.plugins_auto_load { out.push("${drac.plugin.literal(name)}, ") }
+    out.push("]\n        plugin_tables: [")
+    for table in cfg.plugin_tables {
+        out.push("drac.Pair { key: ${drac.plugin.literal(table.key)}, value: ${drac.plugin.literal(table.value)} }, ")
+    }
+    out.push("]\n    }\n")
+    out
+}
+
+/// Writes `out` for the config at `path`, or for none.
+pub fn bake(path: str, out: str) needs { std.sys.Fs, std.Log } fails { drac.Error, std.sys.IoError, std.Malformed } {
+    let fixed = path != "none"
+    let body = "    draconis.config.Config.default_for(\"\")\n"
+    let settings = ""
+    if fixed {
+        let cfg = draconis.config.parse(std.sys.Fs.read_text(path)?, "")?
+        body = source(cfg)
+        for table in cfg.plugin_tables {
+            if drac.host.settings_source(table.key, table.value) is .Some(value) {
+                settings.push("    plugins.${table.key}.compile_in($value)\n")
+            }
+        }
+    }
+    let file = "/// The configuration compiled into this build. `--bake-config` writes this file; see README.md.\nnamespace draconis.baked\n\n/// Whether `config` replaces `config.toml`.\npub const ENABLED: bool = $fixed\n\npub fn config() -> draconis.config.Config {\n$body}\n\n/// Gives plugins the settings they compile in.\npub fn configure(mut plugins: drac.host.StaticPlugins) {\n$settings}\n"
+    std.sys.write_text(out, file)?
+}

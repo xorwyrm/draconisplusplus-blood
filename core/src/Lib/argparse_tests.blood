@@ -1,0 +1,121 @@
+/// Port of core/tests/test_argparser.cpp: flags, values, defaults and errors.
+namespace drac.argparse_tests
+
+test "flag" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["-v", "--verbose"]).flag())
+    let action = parser.parse(["--verbose"])?
+    assert action is .Continue
+    assert parser.get_bool("--verbose")
+    assert parser.is_used("-v")
+}
+
+test "value" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["-o", "--output"]))
+    let action = parser.parse(["-o", "out.txt"])?
+    assert action is .Continue
+    assert parser.get_str("-o") == "out.txt"
+}
+
+test "integer conversion" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["-c", "--count"]).default_i32(1))
+    let action = parser.parse(["--count", "42"])?
+    assert action is .Continue
+    assert parser.get_i32("--count") == 42
+}
+
+test "default value" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["-c", "--count"]).default_i32(10))
+    let action = parser.parse([])?
+    assert action is .Continue
+    assert parser.get_i32("--count") == 10
+}
+
+test "number conversion" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["--ratio"]).default_f64(1.5))
+    let action = parser.parse(["--ratio", "2.25"])?
+    assert action is .Continue
+    assert parser.get_f64("--ratio") == 2.25
+    match (try parser.parse(["--ratio", "x"])) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code is .InvalidArgument,
+    }
+}
+
+test "missing value" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["-o"]))
+    match (try parser.parse(["-o"])) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code is .InvalidArgument,
+    }
+}
+
+test "unknown argument" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    match (try parser.parse(["--unknown"])) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code is .InvalidArgument,
+    }
+}
+
+test "returns help action" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    let action = parser.parse(["--help"])?
+    assert action is .ShowHelp
+}
+
+test "returns version action" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    let action = parser.parse(["--version"])?
+    assert action is .ShowVersion
+}
+
+test "duplicate aliases use latest registration" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["--same"]).default_text("first"))
+    parser.add(drac.argparse.Argument.new(["--same"]).default_text("second"))
+    let action = parser.parse([])?
+    assert action is .Continue
+    assert parser.get_str("--same") == "second"
+}
+
+test "choices are validated without regard to case" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["--mode"]).default_text("").choices(["First", "Second"]))
+    let action = parser.parse(["--mode", "SECOND"])?
+    assert action is .Continue
+    assert parser.get_str("--mode") == "SECOND"
+    match (try parser.parse(["--mode", "third"])) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.code is .InvalidArgument
+            assert e.message == "Invalid value 'third' for argument '--mode'. Allowed values: first, second"
+        },
+    }
+}
+
+test "help text lists arguments, choices and defaults" {
+    let parser = drac.argparse.ArgumentParser.new("prog", "1.0")
+    parser.add(drac.argparse.Argument.new(["-l", "--log-level"]).help("Set level.").default_text("info").choices(["Trace", "Debug", "Info", "Warn", "Error"]))
+    let help = parser.help_text()
+    assert help.starts_with("Usage: prog [-h] [-v] [-l VALUE]\n\nArguments:\n")
+    assert help.contains("  -l, --log-level VALUE\n    Set level.\n    Available values: trace, debug, info, warn, error\n    Default: info\n")
+}
+
+test "arguments survive growth and reservation" {
+    let parser = drac.argparse.ArgumentParser.new("testprog", "0.1.0")
+    parser.add(drac.argparse.Argument.new(["--retained"]).flag())
+    for index in 0..256 {
+        let name = "--extra-${index}"
+        parser.add(drac.argparse.Argument.new([name]).flag())
+    }
+    parser.reserve_arguments(1024)
+    let action = parser.parse(["--retained"])?
+    assert action is .Continue
+    assert parser.get_bool("--retained")
+}

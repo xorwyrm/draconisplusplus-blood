@@ -1,0 +1,504 @@
+/// The commands that print something other than the box.
+namespace draconis.cli
+
+priv const CORE_READOUT_COUNT: u64 = 14
+
+priv struct Failure {
+    label: str
+    message: str
+    code: str
+}
+
+priv struct PluginFailure {
+    label: str
+    error: Option<str>
+}
+
+priv struct BenchResult {
+    name: str
+    duration_ms: f64
+    success: bool
+}
+
+/// The C++ enum spelling of a failure category.
+priv fn code_name(code: drac.Code) -> str {
+    match code {
+        .ApiUnavailable => "ApiUnavailable",
+        .ConfigurationError => "ConfigurationError",
+        .CorruptedData => "CorruptedData",
+        .InternalError => "InternalError",
+        .InvalidArgument => "InvalidArgument",
+        .IoError => "IoError",
+        .NetworkError => "NetworkError",
+        .NotFound => "NotFound",
+        .NotSupported => "NotSupported",
+        .Other => "Other",
+        .OutOfMemory => "OutOfMemory",
+        .ParseError => "ParseError",
+        .PermissionDenied => "PermissionDenied",
+        .PermissionRequired => "PermissionRequired",
+        .PlatformSpecific => "PlatformSpecific",
+        .ResourceExhausted => "ResourceExhausted",
+        .Timeout => "Timeout",
+        .UnavailableFeature => "UnavailableFeature",
+    }
+}
+
+priv fn plugin_type_name(kind: drac.PluginType) -> str {
+    match kind {
+        .InfoProvider => "InfoProvider",
+        .OutputFormat => "OutputFormat",
+    }
+}
+
+/// A readout that was never asked for is no failure.
+priv fn record_failure<T>(mut failures: Vec<Failure>, label: str, r: drac.Readout<T>) {
+    match r {
+        .Failed(e) => {
+            let code = code_name(e.code)
+            failures.push(Failure { label: label.clone(), message: e.message.clone(), code })
+        },
+        _ => {},
+    }
+}
+
+/// The doctor report: every failed core and plugin readout, plus a pass/fail summary.
+pub fn doctor_report(info: draconis.info.SystemInfo) -> str {
+    let failures: Vec<Failure> = []
+    record_failure(mut failures, "Date", info.date)
+    record_failure(mut failures, "Host", info.host)
+    record_failure(mut failures, "KernelVersion", info.kernel)
+    record_failure(mut failures, "OperatingSystem", info.os)
+    record_failure(mut failures, "CPUModel", info.cpu)
+    record_failure(mut failures, "CPUCores", info.cores)
+    record_failure(mut failures, "GPUModel", info.gpu)
+    record_failure(mut failures, "MemoryInfo", info.memory)
+    record_failure(mut failures, "DesktopEnvironment", info.desktop)
+    record_failure(mut failures, "WindowManager", info.window_manager)
+    record_failure(mut failures, "DiskUsage", info.disk)
+    record_failure(mut failures, "Shell", info.shell)
+    record_failure(mut failures, "Uptime", info.uptime)
+    record_failure(mut failures, "PackageCount", info.packages)
+
+    let out = std.text.with_capacity(1024)
+    out.push("Doctor Report:\n==============\n\nCore System Readouts:\n---------------------\n")
+    if failures.len() == 0 {
+        out.push("  ✓ All ")
+        std.text.push_u64(mut out, CORE_READOUT_COUNT)
+        out.push(" core readouts were successful!\n")
+    } else {
+        out.push("  Out of ")
+        std.text.push_u64(mut out, CORE_READOUT_COUNT)
+        out.push(" core readouts, ")
+        std.text.push_u64(mut out, failures.len())
+        out.push(" failed.\n\n")
+        for f in failures {
+            out.push("  ✗ \"")
+            out.push(f.label)
+            out.push("\" failed: ")
+            out.push(f.message)
+            out.push(" (")
+            out.push(f.code)
+            out.push(")\n")
+        }
+    }
+
+    let plugin_failures: Vec<PluginFailure> = []
+    let plugin_successes: Vec<str> = []
+    for r in info.readings {
+        match r.value {
+            .Some(_) => plugin_successes.push(r.label.clone()),
+            .None => {
+                let err: Option<str> = match r.error {
+                    .Some(m) => .Some(m.clone()),
+                    .None => .None,
+                }
+                plugin_failures.push(PluginFailure { label: r.label.clone(), error: err })
+            },
+        }
+    }
+
+    if info.readings.len() > 0 {
+        out.push("\nPlugin Readouts:\n----------------\n")
+        if plugin_failures.len() == 0 {
+            out.push("  ✓ All ")
+            std.text.push_u64(mut out, info.readings.len())
+            out.push(" plugin readouts were successful!\n")
+        } else {
+            out.push("  Out of ")
+            std.text.push_u64(mut out, info.readings.len())
+            out.push(" plugin readouts, ")
+            std.text.push_u64(mut out, plugin_failures.len())
+            out.push(" failed.\n\n")
+            for f in plugin_failures {
+                out.push("  ✗ Plugin \"")
+                out.push(f.label)
+                match f.error {
+                    .Some(m) => {
+                        out.push("\" failed: ")
+                        out.push(m)
+                    },
+                    .None => out.push("\" failed to provide data"),
+                }
+                out.push("\n")
+            }
+        }
+        if plugin_successes.len() > 0 {
+            out.push("\n  Successful plugins:\n")
+            for label in plugin_successes {
+                out.push("    ✓ ")
+                out.push(label)
+                out.push("\n")
+            }
+        }
+    }
+
+    let total = CORE_READOUT_COUNT + info.readings.len()
+    let failed = failures.len() + plugin_failures.len()
+    out.push("\n")
+    if failed == 0 {
+        out.push("Summary: All ")
+        std.text.push_u64(mut out, total)
+        out.push(" readouts passed! ✓\n")
+    } else {
+        out.push("Summary: ")
+        std.text.push_u64(mut out, total - failed)
+        out.push("/")
+        std.text.push_u64(mut out, total)
+        out.push(" readouts passed (")
+        std.text.push_u64(mut out, failed)
+        out.push(" failed)\n")
+    }
+    out
+}
+
+priv fn view_eq(a: view str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// `template` with each `{key}` replaced; unknown keys vanish.
+pub fn compact(template: str, info: draconis.info.SystemInfo) -> str {
+    let pairs = draconis.info.to_map(info)
+    let out = std.text.with_capacity(template.len())
+    let n = template.len()
+    let pos: u64 = 0
+    while pos < n {
+        let open = std.text.find_byte_in(template, pos, n, '{')
+        if open >= n {
+            std.text.push(mut out, template[pos..n])
+            break
+        }
+        if open > pos {
+            std.text.push(mut out, template[pos..open])
+        }
+        let close = std.text.find_byte_in(template, open + 1, n, '}')
+        if close >= n {
+            std.text.push(mut out, template[open..n])
+            break
+        }
+        let key: view str = template[open + 1..close]
+        let i: u64 = 0
+        while i < pairs.len() {
+            if view_eq(key, pairs[i].key) {
+                std.text.push(mut out, pairs[i].value)
+                break
+            }
+            i += 1
+        }
+        pos = close + 1
+    }
+    out
+}
+
+/// Right-aligned to 8 columns with two decimals, like `{:>8.2f}`.
+priv fn push_ms(mut out: str, ms: f64) {
+    let tmp = std.text.with_capacity(32)
+    std.text.push_f64_ties_even(mut tmp, ms, 2)
+    if tmp.len() < 8 {
+        let pad = 8 - tmp.len()
+        let i: u64 = 0
+        while i < pad {
+            out.push_byte(32)
+            i += 1
+        }
+    }
+    std.text.push(mut out, tmp)
+}
+
+priv fn push_result(mut out: str, max_name_len: u64, r: BenchResult) {
+    out.push("  ")
+    if r.success {
+        out.push("✓")
+    } else {
+        out.push("✗")
+    }
+    out.push_byte(32)
+    out.push(r.name)
+    let pad = if max_name_len > r.name.len() { max_name_len - r.name.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte(32)
+        i += 1
+    }
+    out.push_byte(32)
+    push_ms(mut out, r.duration_ms)
+    out.push(" ms\n")
+}
+
+priv fn elapsed_ms(t: std.time.Timer) -> f64 needs { std.sys.Clock } {
+    t.elapsed_ns().to_f64() / 1_000_000.0
+}
+
+priv fn bench_result(name: str, duration_ms: f64, success: bool) -> BenchResult {
+    BenchResult { name: name.clone(), duration_ms, success }
+}
+
+/// The benchmark report: per-probe timings, plugin timings and the render pass.
+pub fn benchmark(mut cache: drac.cache.Cache, mut plugins: drac.host.Manager, cfg: draconis.config.Config) -> str needs { drac.Rt } {
+    let results: Vec<BenchResult> = Vec.with_capacity(24)
+    results.push(bench_result("Plugin Initialization", 0.0, true))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.desktop()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Desktop Environment", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.display.window_manager()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Window Manager", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.os_info()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Operating System", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.kernel()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Kernel Version", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.host()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Host", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.cpu_model()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("CPU Model", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.cpu_cores()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("CPU Cores", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.gpu.model(.None)?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("GPU Model", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.shell()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Shell", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.memory()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Memory Info", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.disk.usage()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Disk Usage", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.probe.os.uptime()?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Uptime", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    let ok = try { let _ = drac.packages.total(mut cache, cfg.packages)?; true } catch { drac.Error { .. } => false }
+    results.push(bench_result("Package Count", elapsed_ms(t), ok))
+
+    let t = std.time.Timer.start()
+    plugins.load_of_type(.InfoProvider, mut cache) { _id => true }
+    results.push(bench_result("Info provider initialization", elapsed_ms(t), true))
+
+    for p in plugins.list_loaded() {
+        let t = std.time.Timer.start()
+        let reading = plugins.collect_one(p.id, mut cache)
+        let ms = elapsed_ms(t)
+        if reading is .Some(r) {
+            results.push(bench_result("Plugin: ${p.name}", ms, r.fields.is_some() && r.value.is_some()))
+        }
+    }
+
+    let cstart = std.time.Timer.start()
+    let data = draconis.info.collect(mut cache, mut plugins, cfg, "", false)
+    let cend = std.time.Timer.start()
+    let construction_ms = (cend.start_ns - cstart.start_ns).to_f64() / 1_000_000.0
+    results.push(bench_result("SystemInfo Construction", construction_ms, true))
+
+    let locale = drac.locale.Locale.pick(cfg.language)
+    let size = if cfg.responsive {
+        draconis.ui.logo.term_size(.None)
+    } else {
+        draconis.ui.logo.TermSize { cols: .None, rows: .None }
+    }
+    let ustart = std.time.Timer.start()
+    let rendered = draconis.ui.layout.render(cfg, data, locale, true, .None, size)
+    let uend = std.time.Timer.start()
+    let ui_ms = (uend.start_ns - ustart.start_ns).to_f64() / 1_000_000.0
+    let rendered_ok = !rendered.is_empty()
+    results.push(bench_result("UI Rendering", ui_ms, rendered_ok))
+    let total_ms = (uend.start_ns - cstart.start_ns).to_f64() / 1_000_000.0
+    results.push(bench_result("Collection and rendering", total_ms, rendered_ok))
+
+    let core: Vec<BenchResult> = []
+    let plugin_results: Vec<BenchResult> = []
+    let stage: Vec<BenchResult> = []
+    for r in results {
+        let name = r.name.clone()
+        let item = BenchResult { name, duration_ms: r.duration_ms, success: r.success }
+        if r.name == "SystemInfo Construction" || r.name == "UI Rendering" || r.name == "Collection and rendering" {
+            stage.push(item)
+        } else if r.name.starts_with("Plugin: ") {
+            plugin_results.push(item)
+        } else {
+            core.push(item)
+        }
+    }
+    core.sort_by({ (a: BenchResult, b: BenchResult) -> std.Ordering =>
+        if a.duration_ms > b.duration_ms { .Less } else if a.duration_ms < b.duration_ms { .Greater } else { .Equal }
+    })
+    plugin_results.sort_by({ (a: BenchResult, b: BenchResult) -> std.Ordering =>
+        if a.duration_ms > b.duration_ms { .Less } else if a.duration_ms < b.duration_ms { .Greater } else { .Equal }
+    })
+
+    let max_name_len: u64 = 0
+    for r in core {
+        if r.name.len() > max_name_len { max_name_len = r.name.len() }
+    }
+    for r in plugin_results {
+        if r.name.len() > max_name_len { max_name_len = r.name.len() }
+    }
+    for r in stage {
+        if r.name.len() > max_name_len { max_name_len = r.name.len() }
+    }
+
+    let out = std.text.with_capacity(2048)
+    out.push("Benchmark Results:\n==================\n")
+    let core_time: f64 = 0.0
+    if core.len() > 0 {
+        out.push("\nCore System Data:\n-----------------\n")
+        for r in core {
+            push_result(mut out, max_name_len, r)
+            core_time += r.duration_ms
+        }
+        out.push("\n  Subtotal: ")
+        push_ms(mut out, core_time)
+        out.push(" ms (")
+        std.text.push_u64(mut out, core.len())
+        out.push(" sources)\n")
+    }
+    let plugin_time: f64 = 0.0
+    if plugin_results.len() > 0 {
+        out.push("\nPlugin Data:\n------------\n")
+        for r in plugin_results {
+            push_result(mut out, max_name_len, r)
+            plugin_time += r.duration_ms
+        }
+        out.push("\n  Subtotal: ")
+        push_ms(mut out, plugin_time)
+        out.push(" ms (")
+        std.text.push_u64(mut out, plugin_results.len())
+        out.push(" plugins)\n")
+    }
+    out.push("\n  Diagnostic probe time: ")
+    push_ms(mut out, core_time + plugin_time)
+    out.push(" ms\nCollection/render pass (measured separately, after the probes):\n")
+    for r in stage {
+        push_result(mut out, max_name_len, r)
+    }
+    out.push("Cache: ")
+    if cache.ignore {
+        out.push("bypassed")
+    } else {
+        out.push("enabled; earlier probes may warm entries")
+    }
+    out.push("\n")
+    out
+}
+
+/// The `--list-plugins` report.
+pub fn list_plugins(plugins: drac.host.Manager) -> str {
+    let loaded = plugins.list_loaded()
+    let discovered = plugins.list_discovered()
+    let out = std.text.with_capacity(1024)
+    out.push("Plugin System Status: ${loaded.len()} loaded, ${discovered.len()} discovered\n\n")
+    if loaded.len() > 0 {
+        out.push("Loaded Plugins:\n==============\n")
+        for p in loaded {
+            out.push("  • ${p.name} v${p.version} (${p.author})\n    Description: ${p.description}\n    Type: ${plugin_type_name(p.kind)}\n\n")
+        }
+    }
+    if discovered.len() > 0 {
+        out.push("Discovered Plugins:\n==================\n")
+        for name in discovered { out.push("  • $name (available)\n") }
+        out.push("\n")
+    }
+    if loaded.len() == 0 && discovered.len() == 0 {
+        out.push("No plugins found. Checked directories:\n")
+        for path in plugins.search_paths() { out.push("  - $path\n") }
+    }
+    out
+}
+
+/// The loaded plugin's details, or a "not found" text in `Err`.
+pub fn plugin_info(plugins: drac.host.Manager, name: str) -> Result<str, str> needs { drac.Rt } {
+    if !plugins.is_loaded(name) { return .Err("Plugin '$name' not found. Use --list-plugins to see available plugins.") }
+    let m = plugins.metadata(name) catch { e => return .Err(e.message.clone()) }
+    let out = std.text.with_capacity(512)
+    out.push("Plugin Information: ")
+    out.push(m.name)
+    out.push("\n========================\nName: ")
+    out.push(m.name)
+    out.push("\nVersion: ")
+    out.push(m.version)
+    out.push("\nAuthor: ")
+    out.push(m.author)
+    out.push("\nDescription: ")
+    out.push(m.description)
+    out.push("\nType: ")
+    out.push(plugin_type_name(m.kind))
+    out.push("\nStatus: Ready\n")
+    if m.needs_network || m.needs_filesystem || m.needs_admin || m.needs_caching {
+        out.push("\nDependencies:\n")
+        if m.needs_network {
+            out.push("  • Network access\n")
+        }
+        if m.needs_filesystem {
+            out.push("  • Filesystem access\n")
+        }
+        if m.needs_admin {
+            out.push("  • Administrator privileges\n")
+        }
+        if m.needs_caching {
+            out.push("  • Caching system\n")
+        }
+    }
+    if m.kind is .InfoProvider {
+        out.push("\nProvided Fields:\n")
+        for field in m.fields {
+            out.push("  • ")
+            out.push(field)
+            out.push("\n")
+        }
+    }
+    .Ok(out)
+}
+
+/// `info` in the format called `name`.
+pub fn formatted(mut plugins: drac.host.Manager, name: str, info: draconis.info.SystemInfo, mut cache: drac.cache.Cache) -> str needs { drac.Rt } fails { drac.Error } {
+    plugins.format(name, draconis.info.to_map(info), info.readings, mut cache)?
+}

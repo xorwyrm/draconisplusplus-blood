@@ -1,0 +1,26 @@
+/// Two programs from one source. The lean one starts faster by leaving out the network code and the
+/// SQL engine; when a run needs either, it becomes the full program beside it. `build-fast.sh` makes
+/// both. A plain build is the full program.
+namespace drac.split
+
+/// Whether this is the lean program.
+pub const LEAN: bool = false
+
+/// The full program: this one, or for the lean one the path with `-full` added.
+pub fn full_path() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let own = std.sys.Process.self_path()?
+    if LEAN { "$own-full" } else { own }
+}
+
+/// Continues as the full program, with the same arguments. Nothing may be printed before this. It
+/// returns only when that program can't be started, with the reason.
+pub fn hand_over() -> drac.Error needs { std.sys.Process, drac.libc.Sys } {
+    let path = full_path() catch { std.sys.IoError { kind, .. } => return drac.Error.new(.NotFound, "Can't find the full program: ${kind.message()}") }
+    provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return drac.Error.new(.NotFound, "Can't find the full program") }
+        // Windows has no lean program: it can't replace a process.
+        if std.os.target() is .Windows { return drac.Error.new(.NotSupported, "Can't start $path") }
+        let code = drac.libc.Sys.become(name)
+        drac.Error.new(.NotFound, "Can't start $path: ${std.os.Errno { code }.message()}")
+    }
+}

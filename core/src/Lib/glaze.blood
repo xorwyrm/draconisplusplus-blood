@@ -1,0 +1,117 @@
+/// JSON parse errors in the form the C++ plugins reported them through glaze.
+namespace drac.glaze
+
+/// The glaze error code that matches a std.json parse failure.
+pub fn code(b: std.json.Bad) -> str {
+    let e = b.expected
+    if e == "a JSON value" {
+        return "expected_brace"
+    }
+    if e == "an object" {
+        return "expected_brace"
+    }
+    if e == "an array" || e == "a list" {
+        return "expected_bracket"
+    }
+    if e == "str" {
+        return "expected_quote"
+    }
+    if e == "f64" || e == "i64" || e == "u64" || e == "i32" {
+        return "parse_number_failure"
+    }
+    if e == "`:`" {
+        return "expected_colon"
+    }
+    if e == "`,` or `}`" || e == "`,` or `]`" {
+        return "expected_comma"
+    }
+    "syntax_error"
+}
+
+/// `glz::format_error`: the position and code, then the source line and a caret.
+pub fn detail(src: [u8], b: std.json.Bad) -> str {
+    let code = code(b)
+    let at = b.at
+    if src.len() == 0 {
+        return "index 0: no_read_input"
+    }
+    if at >= src.len() {
+        let out = std.text.with_capacity(48)
+        std.text.push(mut out, "index ")
+        std.text.push_u64(mut out, at)
+        std.text.push(mut out, ": ")
+        std.text.push(mut out, code)
+        return out
+    }
+    let line: u64 = 1
+    let offset: u64 = 0
+    let i: u64 = 0
+    while i < at {
+        if src[i] == '\n' {
+            line += 1
+            offset = i + 1
+        }
+        i += 1
+    }
+    let column = at - offset + 1
+    let ctx_end = at + 1
+    while ctx_end < src.len() && src[ctx_end] != '\n' {
+        ctx_end += 1
+    }
+    let ctx_begin = offset
+    let front: u64 = 0
+    let rear: u64 = 0
+    if ctx_end - ctx_begin > 64 {
+        if column <= 32 {
+            rear = 64
+            ctx_end = ctx_begin + 64
+        } else {
+            front = column - 32
+            ctx_begin += front
+            if ctx_end - ctx_begin > 64 {
+                rear = front + 64
+                ctx_end = offset + rear
+            }
+        }
+    }
+    let ctx_bytes = std.bytes.Bytes.with_capacity(ctx_end - ctx_begin)
+    let j = ctx_begin
+    while j < ctx_end {
+        let c = src[j]
+        if c == '\t' {
+            ctx_bytes.push_byte(' ')
+        } else {
+            ctx_bytes.push_byte(c)
+        }
+        j += 1
+    }
+    let context = ctx_bytes.into_str_lossy()
+    let out = std.text.with_capacity(128 + context.len())
+    std.text.push_u64(mut out, line)
+    std.text.push_byte(mut out, ':')
+    std.text.push_u64(mut out, column)
+    std.text.push(mut out, ": ")
+    std.text.push(mut out, code)
+    std.text.push_byte(mut out, '\n')
+    if front > 0 {
+        std.text.push(mut out, "...")
+        std.text.push(mut out, context)
+        if rear > 0 {
+            std.text.push(mut out, "...\n   ")
+        } else {
+            std.text.push(mut out, "\n   ")
+        }
+    } else {
+        std.text.push(mut out, "   ")
+        std.text.push(mut out, context)
+        std.text.push(mut out, "\n   ")
+    }
+    let spaces = column - 1 - front
+    let s: u64 = 0
+    while s < spaces {
+        std.text.push_byte(mut out, ' ')
+        s += 1
+    }
+    std.text.push_byte(mut out, '^')
+    out
+}

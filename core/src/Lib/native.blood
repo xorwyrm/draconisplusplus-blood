@@ -1,0 +1,342 @@
+/// The readouts macOS and Windows take through C (`c/native.h`).
+namespace drac.native
+
+/// A C `uint8_t *` output.
+@repr(C)
+@derive(Copy)
+pub struct U8 { pub v: u8 }
+
+/// A C `uint32_t *` output.
+@repr(C)
+@derive(Copy)
+pub struct U32 { pub v: u32 }
+
+/// A C `uint64_t *` output.
+@repr(C)
+@derive(Copy)
+pub struct U64 { pub v: u64 }
+
+/// A C `int64_t *` output.
+@repr(C)
+@derive(Copy)
+pub struct I64 { pub v: i64 }
+
+/// `drac_disk`.
+@repr(C)
+@derive(Copy)
+pub struct Disk {
+    pub name: [u8; 1024]
+    pub mount: [u8; 1024]
+    pub fstype: [u8; 32]
+    pub drive_type: [u8; 16]
+    pub is_system: u8
+    pub total: u64
+    pub used: u64
+}
+
+priv fn Disk.zero() -> Disk {
+    Disk { name: [0; 1024], mount: [0; 1024], fstype: [0; 32], drive_type: [0; 16], is_system: 0, total: 0, used: 0 }
+}
+
+/// `drac_iface`.
+@repr(C)
+@derive(Copy)
+pub struct Iface {
+    pub name: [u8; 64]
+    pub ipv4: [u8; 16]
+    pub mac: [u8; 18]
+    /// Windows only: what the adapter is.
+    pub description: [u8; 256]
+    /// Windows only: `IFACE_TUNNEL`, `IFACE_PPP` or 0.
+    pub kind: u8
+    pub is_up: u8
+    pub is_loopback: u8
+    /// Windows only, and only from `adapters`.
+    pub index: u32
+}
+
+pub const IFACE_TUNNEL: u8 = 1
+pub const IFACE_PPP: u8 = 2
+
+priv fn Iface.zero() -> Iface {
+    Iface { name: [0; 64], ipv4: [0; 16], mac: [0; 18], description: [0; 256], kind: 0, is_up: 0, is_loopback: 0, index: 0 }
+}
+
+/// `drac_battery`.
+@repr(C)
+@derive(Copy)
+pub struct Battery {
+    pub status: i32
+    pub percentage: u8
+    pub has_percentage: u8
+    pub has_remaining: u8
+    pub pad: u8
+    pub remaining_seconds: i64
+}
+
+/// `drac_display`.
+@repr(C)
+@derive(Copy)
+pub struct Display {
+    pub id: u64
+    pub width: u64
+    pub height: u64
+    pub refresh_hz: f64
+    pub is_primary: u8
+}
+
+priv fn Display.zero() -> Display {
+    Display { id: 0, width: 0, height: 0, refresh_hz: 0.0, is_primary: 0 }
+}
+
+/// The text up to the first NUL, or all of it; invalid UTF-8 is replaced, as the C++ keeps the bytes.
+pub fn text_of(buf: [u8]) -> str {
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0 { end += 1 }
+    let bytes = buf[0..end]
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(bytes)
+            out.into_str_lossy()
+        },
+    }
+}
+
+/// The failure a C function answered with `status` about.
+priv fn failure(status: i64) -> drac.Error needs { drac.libc.Sys } {
+    let buf: [u8; 512] = [0; 512]
+    let _ = drac.libc.Sys.native_error(mut buf)
+    drac.Error.new(drac.Code.from_index((-status - 1).to_u64()) ?? .Other, text_of(buf))
+}
+
+priv fn check(status: i32) needs { drac.libc.Sys } fails { drac.Error } {
+    if status < 0 { fail failure(status.to_i64()) }
+}
+
+/// What `read` writes; it answers the length, or a failure's status.
+priv fn text(read: (mut [u8]) -> i64) -> str needs { drac.libc.Sys } fails { drac.Error } {
+    let buf: [u8; 1024] = [0; 1024]
+    let length = read(mut buf)
+    if length < 0 { fail failure(length) }
+    text_of(buf)
+}
+
+pub fn os_info() -> drac.OsInfo needs { drac.libc.Sys } fails { drac.Error } {
+    let name: [u8; 256] = [0; 256]
+    let version: [u8; 256] = [0; 256]
+    check(drac.libc.Sys.native_os(mut name, mut version))?
+    drac.OsInfo { name: text_of(name), version: text_of(version), id: distro_id() }
+}
+
+pub fn distro_id() -> str { if std.os.target() is .Windows { "windows" } else { "macos" } }
+
+pub fn kernel() -> str needs { drac.libc.Sys } fails { drac.Error } { text({ mut buf => drac.libc.Sys.native_kernel(mut buf) })? }
+
+pub fn host() -> str needs { drac.libc.Sys } fails { drac.Error } {
+    let model = text({ mut buf => drac.libc.Sys.native_host(mut buf) })?
+    if std.os.target() is .Windows { model } else { drac.probe.macos.product_name(model)? }
+}
+
+pub fn cpu_model() -> str needs { drac.libc.Sys } fails { drac.Error } { text({ mut buf => drac.libc.Sys.native_cpu_model(mut buf) })? }
+
+pub fn gpu_model() -> str needs { drac.libc.Sys } fails { drac.Error } { text({ mut buf => drac.libc.Sys.native_gpu_model(mut buf) })? }
+
+pub fn window_manager() -> str needs { drac.libc.Sys } fails { drac.Error } { text({ mut buf => drac.libc.Sys.native_window_manager(mut buf) })? }
+
+pub fn desktop() -> str needs { drac.libc.Sys } fails { drac.Error } { text({ mut buf => drac.libc.Sys.native_desktop(mut buf) })? }
+
+pub fn cpu_cores() -> drac.CpuCores needs { drac.libc.Sys } fails { drac.Error } {
+    let physical = U32 { v: 0 }
+    let logical = U32 { v: 0 }
+    check(drac.libc.Sys.native_cpu_cores(mut physical, mut logical))?
+    drac.CpuCores { physical: physical.v.to_u64(), logical: logical.v.to_u64() }
+}
+
+/// Different after every boot, so cached hardware facts last until the next one.
+pub fn boot_mark() -> Option<str> needs { drac.libc.Sys } {
+    let mark = I64 { v: 0 }
+    if drac.libc.Sys.native_boot_mark(mut mark) < 0 { return .None }
+    .Some("${mark.v}")
+}
+
+pub fn memory() -> drac.Usage needs { drac.libc.Sys } fails { drac.Error } {
+    let used = U64 { v: 0 }
+    let total = U64 { v: 0 }
+    check(drac.libc.Sys.native_memory(mut used, mut total))?
+    drac.Usage { used: used.v, total: total.v }
+}
+
+pub fn uptime() -> u64 needs { drac.libc.Sys } fails { drac.Error } {
+    let seconds = I64 { v: 0 }
+    check(drac.libc.Sys.native_uptime(mut seconds))?
+    seconds.v.to_u64()
+}
+
+pub fn shell() -> str needs { std.sys.Env, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows { return text({ mut buf => drac.libc.Sys.native_shell(mut buf) })? }
+    let .Some(path) = std.sys.Env.var("SHELL") else {
+        fail drac.Error.new(.ConfigurationError, "Could not find SHELL environment variable (SHELL not set in environment)")
+    }
+    if path.ends_with("bash") { return "Bash" }
+    if path.ends_with("zsh") { return "Zsh" }
+    if path.ends_with("ksh") { return "KornShell" }
+    if path.ends_with("fish") { return "Fish" }
+    if path.ends_with("tcsh") { return "TCsh" }
+    if path.ends_with("csh") { return "Csh" }
+    if path.ends_with("sh") { return "Sh" }
+    if path.ends_with("nu") { return "NuShell" }
+    path
+}
+
+/// The user's name; Windows only.
+pub fn user() -> str needs { drac.libc.Sys } fails { drac.Error } { text({ mut buf => drac.libc.Sys.native_user(mut buf) })? }
+
+/// The columns and rows of the console stdout is; Windows only.
+pub fn console_size() -> Option<(u64, u64)> needs { drac.libc.Sys } {
+    let columns = U32 { v: 0 }
+    let rows = U32 { v: 0 }
+    if drac.libc.Sys.native_console_size(mut columns, mut rows) < 0 { return .None }
+    .Some((columns.v.to_u64(), rows.v.to_u64()))
+}
+
+pub fn battery() -> drac.Battery needs { drac.libc.Sys } fails { drac.Error } {
+    let info = Battery { status: 0, percentage: 0, has_percentage: 0, has_remaining: 0, pad: 0, remaining_seconds: 0 }
+    check(drac.libc.Sys.native_battery(mut info))?
+    let status: drac.BatteryStatus = match info.status {
+        1 => .Charging,
+        2 => .Discharging,
+        3 => .Full,
+        _ => .Unknown,
+    }
+    drac.Battery {
+        status,
+        percentage: if info.has_percentage != 0 { .Some(info.percentage) } else { .None },
+        seconds_remaining: if info.has_remaining != 0 { .Some(info.remaining_seconds.to_u64()) } else { .None },
+    }
+}
+
+/// The entries `fill` answers with its status when given room for that many. It sets how many there are.
+priv fn list<T>(fill: (u64, mut U64) -> (i32, Vec<T>)) -> Vec<T> needs { drac.libc.Sys } fails { drac.Error } {
+    let room: u64 = 16
+    while true {
+        let count = U64 { v: 0 }
+        let (status, entries) = fill(room, mut count)
+        check(status)?
+        if count.v <= room {
+            entries.truncate(count.v)
+            return entries
+        }
+        room = count.v
+    }
+    []
+}
+
+priv fn disk_info(d: Disk) -> drac.DiskInfo {
+    drac.DiskInfo {
+        name: text_of(d.name),
+        mount_point: text_of(d.mount),
+        filesystem: text_of(d.fstype),
+        drive_type: text_of(d.drive_type),
+        total: d.total,
+        used: d.used,
+        is_system: d.is_system != 0,
+    }
+}
+
+pub fn disk_usage() -> drac.Usage needs { drac.libc.Sys } fails { drac.Error } {
+    let used = U64 { v: 0 }
+    let total = U64 { v: 0 }
+    check(drac.libc.Sys.native_disk_usage(mut used, mut total))?
+    drac.Usage { used: used.v, total: total.v }
+}
+
+pub fn disks() -> Vec<drac.DiskInfo> needs { drac.libc.Sys } fails { drac.Error } {
+    let found = list({ room, mut count =>
+        let out = Vec.filled(room, Disk.zero())
+        let status = drac.libc.Sys.native_disks(mut out.items.slice_mut(0, room), mut count)
+        (status, out)
+    })?
+    [disk_info(d) for d in found]
+}
+
+pub fn system_disk() -> drac.DiskInfo needs { drac.libc.Sys } fails { drac.Error } {
+    let d = Disk.zero()
+    check(drac.libc.Sys.native_system_disk(mut d))?
+    disk_info(d)
+}
+
+pub fn disk_by_path(path: str) -> drac.DiskInfo needs { drac.libc.Sys } fails { drac.Error } {
+    if path.len() == 0 { fail drac.Error.new(.InvalidArgument, "Path cannot be empty") }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail drac.Error.new(.IoError, "statfs('$path') failed: Invalid argument (errno 22)"),
+        }
+        let d = Disk.zero()
+        check(drac.libc.Sys.native_disk_by_path(name, mut d))?
+        disk_info(d)
+    }
+}
+
+priv fn net_interface(i: Iface) -> drac.NetInterface {
+    let ipv4 = text_of(i.ipv4)
+    let mac = text_of(i.mac)
+    drac.NetInterface {
+        name: text_of(i.name),
+        ipv4: if ipv4.is_empty() { .None } else { .Some(ipv4) },
+        ipv6: .None,
+        mac: if mac.is_empty() { .None } else { .Some(mac) },
+        is_up: i.is_up != 0,
+        is_loopback: i.is_loopback != 0,
+    }
+}
+
+/// Every interface, as C describes it.
+pub fn raw_interfaces() -> Vec<Iface> needs { drac.libc.Sys } fails { drac.Error } {
+    list({ room, mut count =>
+        let out = Vec.filled(room, Iface.zero())
+        let status = drac.libc.Sys.native_ifaces(mut out.items.slice_mut(0, room), mut count)
+        (status, out)
+    })?
+}
+
+/// Every network adapter without its addresses; Windows only.
+pub fn adapters() -> Vec<Iface> needs { drac.libc.Sys } fails { drac.Error } {
+    list({ room, mut count =>
+        let out = Vec.filled(room, Iface.zero())
+        let status = drac.libc.Sys.native_adapters(mut out.items.slice_mut(0, room), mut count)
+        (status, out)
+    })?
+}
+
+pub fn interfaces() -> Vec<drac.NetInterface> needs { drac.libc.Sys } fails { drac.Error } {
+    let found = raw_interfaces()?
+    [net_interface(i) for i in found]
+}
+
+/// The interface the default route uses.
+pub fn primary_interface() -> drac.NetInterface needs { drac.libc.Sys } fails { drac.Error } {
+    let found = Iface.zero()
+    check(drac.libc.Sys.native_primary_iface(mut found))?
+    net_interface(found)
+}
+
+priv fn display_info(d: Display) -> drac.DisplayInfo {
+    drac.DisplayInfo { id: d.id, width: d.width, height: d.height, refresh_hz: d.refresh_hz, is_primary: d.is_primary != 0 }
+}
+
+pub fn outputs() -> Vec<drac.DisplayInfo> needs { drac.libc.Sys } fails { drac.Error } {
+    let found = list({ room, mut count =>
+        let out = Vec.filled(room, Display.zero())
+        let status = drac.libc.Sys.native_displays(mut out.items.slice_mut(0, room), mut count)
+        (status, out)
+    })?
+    [display_info(d) for d in found]
+}
+
+pub fn primary_output() -> drac.DisplayInfo needs { drac.libc.Sys } fails { drac.Error } {
+    let found = Display.zero()
+    check(drac.libc.Sys.native_primary_display(mut found))?
+    display_info(found)
+}

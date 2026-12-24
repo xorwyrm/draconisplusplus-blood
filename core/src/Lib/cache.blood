@@ -1,0 +1,621 @@
+/// Small typed cache: JSON entries in memory and on disk, with a time to live.
+namespace drac.cache
+
+@derive(Copy, Eq, Show)
+pub enum Place { Memory, Temp, Persistent }
+
+/// `ttl_s` of `None` never expires.
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub place: Place
+    pub ttl_s: Option<u64>
+}
+
+/// Memory only, never expiring.
+pub fn Policy.in_memory() -> Policy { Policy { place: .Memory, ttl_s: .None } }
+
+/// Persistent, never expiring.
+pub fn Policy.never_expire() -> Policy { Policy { place: .Persistent, ttl_s: .None } }
+
+/// Temp directory, one minute.
+pub fn Policy.temp_directory() -> Policy { Policy { place: .Temp, ttl_s: .Some(60) } }
+
+priv struct MemEntry {
+    data: str
+    created_ns: i64
+    expires_ns: i64
+}
+
+priv struct DiskHit<T> {
+    value: T
+    data: str
+    created_ns: i64
+    expires_ns: i64
+}
+
+/// A value that holds while its stamp, a description of what it came from, stays the same.
+priv struct Fact {
+    key: str
+    stamp: str
+    json: str
+}
+
+/// Every fact, in one file so a run opens one: a header line with the body's length and checksum,
+/// then `key`, `stamp` and JSON per line. It's overwritten in place, a tenth of the cost of replacing
+/// it; a body cut short or mixed with an older one fails its checksum and counts as no facts.
+priv const FACTS_FILE: str = "facts"
+priv const FACTS_VERSION: str = "facts1 "
+
+priv fn checksum(body: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for byte in body { hash = std.u64.wrapping_mul(hash ^ byte.to_u64(), 1099511628211) }
+    hash
+}
+
+pub struct Cache {
+    pub ignore: bool
+    pub temp_dir: str
+    pub persistent_dir: str
+    /// What `get_or_set` caches under; starts like the C++ `CacheManager`'s: persistent, one minute.
+    pub policy: Policy = Policy { place: .Persistent, ttl_s: .Some(60) }
+    priv entries: Map<str, MemEntry>
+    priv facts: Option<Vec<Fact>>
+    priv facts_changed: bool
+}
+
+/// The user's cache directory, `~/.cache/draconis++-blood`; kept apart from the C++ program's.
+pub fn Cache.persistent_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows && drac.env.local_app_data() is .Some(dir) { return "$dir/cache-blood" }
+    let home = drac.env.home() ?? "."
+    std.path.join(home, ".cache/draconis++-blood")
+}
+
+/// The system temp directory's cache folder.
+pub fn Cache.temp_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.temp_dir(), "draconis++-blood")
+}
+
+/// The user's cache; with `ignore`, every lookup misses and nothing is stored.
+pub fn Cache.open(ignore: bool) -> Cache needs { std.sys.Env } {
+    Cache {
+        ignore,
+        temp_dir: Cache.temp_dir(),
+        persistent_dir: Cache.persistent_dir(),
+        entries: Map.new(),
+        facts: .None,
+        facts_changed: false,
+    }
+}
+
+/// Replaces the policy `get_or_set` uses and drops the in-memory entries made under the old one.
+pub fn Cache.set_global_policy(mut c: Cache, policy: Policy) {
+    c.policy = policy
+    c.entries.clear()
+}
+
+/// The policy `get_or_set` currently uses.
+pub fn Cache.global_policy(c: Cache) -> Policy { c.policy }
+
+/// A cache whose two directories sit under `dir`.
+pub fn Cache.at(dir: str) -> Cache {
+    Cache { ignore: false, temp_dir: "$dir/temp", persistent_dir: "$dir/persistent", entries: Map.new(), facts: .None, facts_changed: false }
+}
+
+pub fn Cache.get<T: std.Json>(mut c: Cache, key: str, policy: Policy) -> Option<T> needs { std.sys.Fs, std.sys.Clock } {
+    if c.ignore || !Cache.valid_key(key) {
+        return Option.None
+    }
+    lookup<T>(mut c, key, policy)
+}
+
+pub fn Cache.put<T: std.Json>(mut c: Cache, key: str, value: T, policy: Policy) needs { std.sys.Fs, std.sys.Clock } {
+    if c.ignore || !Cache.valid_key(key) {
+        return
+    }
+    invalidate_impl(mut c, key)
+    let data_json = std.json.encode(value)
+    store(mut c, key, move data_json, policy)
+}
+
+/// The value `put_stamped` stored, while `stamp` is still the same.
+pub fn Cache.get_stamped<T: std.Json>(mut c: Cache, key: str, stamp: str) -> Option<T> needs { std.sys.Fs } {
+    if c.ignore { return .None }
+    if c.facts is .None { c.facts = .Some(read_facts(c.persistent_dir)) }
+    if c.facts is .Some(facts) {
+        for fact in facts {
+            if fact.key != key { continue }
+            if fact.stamp != stamp { return .None }
+            let cur = std.json.Cursor.new(fact.json)
+            return try { .Some(cur.decode<T>()?) } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    .None
+}
+
+/// Keeps a value until `stamp` changes; `flush` writes it.
+pub fn Cache.put_stamped<T: std.Json>(mut c: Cache, key: str, stamp: str, value: T) needs { std.sys.Fs } {
+    if c.ignore { return }
+    if c.facts is .None { c.facts = .Some(read_facts(c.persistent_dir)) }
+    let kept: Vec<Fact> = []
+    if c.facts is .Some(facts) {
+        for fact in facts {
+            if fact.key != key { kept.push(Fact { key: fact.key.clone(), stamp: fact.stamp.clone(), json: fact.json.clone() }) }
+        }
+    }
+    kept.push(Fact { key: key.clone(), stamp: stamp.clone(), json: std.json.encode(value) })
+    c.facts = .Some(kept)
+    c.facts_changed = true
+}
+
+/// Writes the facts this run found out.
+pub fn Cache.flush(mut c: Cache) needs { std.sys.Fs, std.os.Libc } {
+    if !c.facts_changed { return }
+    c.facts_changed = false
+    let body = std.text.with_capacity(512)
+    if c.facts is .Some(facts) {
+        for fact in facts {
+            body.push(fact.key)
+            body.push("\t")
+            body.push(fact.stamp)
+            body.push("\t")
+            body.push(fact.json)
+            body.push("\n")
+        }
+    }
+    let out = std.text.with_capacity(body.len() + 48)
+    out.push(FACTS_VERSION)
+    std.text.push_u64(mut out, body.len())
+    out.push(" ")
+    std.text.push_u64(mut out, checksum(body))
+    out.push("\n")
+    out.push(body)
+    if std.os.target() is .Windows { return write_file(c.persistent_dir, FACTS_FILE, out) }
+    let path = std.path.join(c.persistent_dir, FACTS_FILE)
+    if !overwrite(path, out) {
+        std.sys.Fs.make_dir_all(c.persistent_dir) catch { std.sys.IoError { .. } => return }
+        let _ = overwrite(path, out)
+    }
+}
+
+/// Writes `text` over the start of the file; whether that worked.
+priv fn overwrite(path: str, text: str) -> bool needs { std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0o600) catch { std.os.Errno { .. } => return false }
+    defer std.os.close_quiet(move fd)
+    let wrote = fd.pwrite(text, 0) catch { std.os.Errno { .. } => return false }
+    wrote == text.len()
+}
+
+/// The stored facts, or none when the file is missing or damaged.
+priv fn read_facts(dir: str) -> Vec<Fact> needs { std.sys.Fs } {
+    let facts: Vec<Fact> = []
+    let .Some(bytes) = read_cache_file(std.path.join(dir, FACTS_FILE)) else { return facts }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return facts }
+    if !text.starts_with(FACTS_VERSION) { return facts }
+    let line_end = std.text.find_byte_in(text, FACTS_VERSION.len(), text.len(), '\n')
+    let space = std.text.find_byte_in(text, FACTS_VERSION.len(), line_end, ' ')
+    if line_end >= text.len() || space >= line_end { return facts }
+    let length = std.text.parse_u64(text[FACTS_VERSION.len()..space]) ?? return facts
+    let sum = std.text.parse_u64(text[space + 1..line_end]) ?? return facts
+    // What follows the body is left from a longer one.
+    if length > text.len() - line_end - 1 { return facts }
+    let end = line_end + 1 + length
+    if checksum(text[line_end + 1..end]) != sum { return facts }
+    let start = line_end + 1
+    while start < end {
+        line_end = std.text.find_byte_in(text, start, end, '\n')
+        let first = std.text.find_byte_in(text, start, line_end, '\t')
+        if first < line_end {
+            let second = std.text.find_byte_in(text, first + 1, line_end, '\t')
+            if second < line_end {
+                facts.push(Fact { key: text[start..first].clone(), stamp: text[first + 1..second].clone(), json: text[second + 1..line_end].clone() })
+            }
+        }
+        start = line_end + 1
+    }
+    facts
+}
+
+/// The stored value, or what `fetch` answers, which is then stored. Failures are never stored.
+pub fn Cache.get_or<T: std.Json>(mut c: Cache, key: str, policy: Policy, fetch: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails E {
+    if c.ignore || !Cache.valid_key(key) {
+        return fetch()?
+    }
+    if lookup<T>(mut c, key, policy) is .Some(v) {
+        return v
+    }
+    let value = fetch()?
+    let data_json = std.json.encode(value)
+    store(mut c, key, move data_json, policy)
+    value
+}
+
+/// The stored value under the cache's global policy, or what `fetch` answers, which is then stored.
+pub fn Cache.get_or_set<T: std.Json>(mut c: Cache, key: str, fetch: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails E {
+    if c.ignore || !Cache.valid_key(key) {
+        return fetch()?
+    }
+    let policy = c.policy
+    if lookup<T>(mut c, key, policy) is .Some(v) {
+        return v
+    }
+    let value = fetch()?
+    let data_json = std.json.encode(value)
+    store(mut c, key, move data_json, policy)
+    value
+}
+
+pub fn Cache.invalidate(mut c: Cache, key: str) needs { std.sys.Fs } {
+    invalidate_impl(mut c, key)
+}
+
+/// Removes every entry, answering how many files went.
+pub fn Cache.invalidate_all(mut c: Cache) -> u64 needs { std.sys.Fs, std.Log } {
+    c.entries.clear()
+    c.facts = .None
+    c.facts_changed = false
+    remove_dir_files(c.persistent_dir, "persistent") + remove_dir_files(c.temp_dir, "temporary")
+}
+
+/// Whether `key` is a plain file name with no path separators, `:` or NUL.
+pub fn Cache.valid_key(key: str) -> bool {
+    let n = key.len()
+    if n == 0 {
+        return false
+    }
+    if key == "." || key == ".." {
+        return false
+    }
+    for i in 0..n {
+        let b = key.byte(i)
+        if b == 47 || b == 92 || b == 58 || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_add_ns(base: i64, secs: u64) -> i64 {
+    if base < 0 {
+        return std.i64.MAX
+    }
+    let max_secs = (std.i64.MAX - base).to_u64() / 1_000_000_000
+    if secs > max_secs {
+        std.i64.MAX
+    } else {
+        base + (secs * 1_000_000_000).to_i64()
+    }
+}
+
+priv fn secs_to_ns(secs: u64) -> i64 {
+    if secs > (std.i64.MAX / 1_000_000_000).to_u64() {
+        std.i64.MAX
+    } else {
+        (secs * 1_000_000_000).to_i64()
+    }
+}
+
+priv fn wall_seconds(now_ns: i64) -> u64 {
+    if now_ns <= 0 {
+        0
+    } else {
+        now_ns.to_u64() / 1_000_000_000
+    }
+}
+
+priv fn mem_expired(created_ns: i64, expires_ns: i64, ttl_s: Option<u64>, now_ns: i64) -> bool {
+    let exp = expires_ns
+    if ttl_s is .Some(t) {
+        let by_policy = sat_add_ns(created_ns, t)
+        if by_policy < exp {
+            exp = by_policy
+        }
+    }
+    now_ns >= exp
+}
+
+priv fn lookup<T: std.Json>(mut c: Cache, key: str, policy: Policy) -> Option<T> needs { std.sys.Fs, std.sys.Clock } {
+    let stale = false
+    let hit: Option<T> = if c.entries.get_view(key) is .Some(entry) {
+        let fresh = if policy.ttl_s is .None && entry.expires_ns == std.i64.MAX {
+            true
+        } else {
+            let now_ns = std.sys.Clock.wall().ns
+            !mem_expired(entry.created_ns, entry.expires_ns, policy.ttl_s, now_ns)
+        }
+        if fresh {
+            let cur = std.json.Cursor.new(entry.data)
+            let decoded: Option<T> = try {
+                Option.Some(cur.decode<T>()?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            if decoded.is_none() {
+                stale = true
+            }
+            decoded
+        } else {
+            stale = true
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+    if stale {
+        let _ = c.entries.remove(key)
+    }
+    if hit is .Some(v) {
+        return Option.Some(v)
+    }
+    let disk: Option<DiskHit<T>> = match policy.place {
+        .Memory => Option.None,
+        .Temp => disk_get<T>(c.temp_dir, key, policy),
+        .Persistent => disk_get<T>(c.persistent_dir, key, policy),
+    }
+    if disk is .Some(d) {
+        c.entries.insert(key.clone(), MemEntry { data: d.data, created_ns: d.created_ns, expires_ns: d.expires_ns })
+        return Option.Some(d.value)
+    }
+    Option.None
+}
+
+priv fn read_cache_file(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    if size > 16_777_216 {
+        return Option.None
+    }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    if size > 0 {
+        let got = std.sys.Fs.read_at(fd, 0, size, mut bytes) catch {
+            std.sys.IoError { .. } => return Option.None,
+        }
+        if got < size {
+            return Option.None
+        }
+    }
+    Option.Some(bytes)
+}
+
+priv fn disk_get<T: std.Json>(dir: str, key: str, policy: Policy) -> Option<DiskHit<T>> needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(dir, key)
+    let bytes = match read_cache_file(path) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let parsed: Option<(T, str, u64, u64, Option<u64>)> = try {
+        let schema_o = cur.opt_u64("schema")?
+        let created_o = cur.opt_u64("created")?
+        let expires_o = cur.opt_u64("expires")?
+        let data_cur = cur.field("data")?
+        let value = data_cur.decode<T>()?
+        let raw = data_cur.raw()?
+        let data_str = std.bytes.to_str(raw)?
+        let schema = match schema_o {
+            .Some(v) => v,
+            .None => 0,
+        }
+        let created = match created_o {
+            .Some(v) => v,
+            .None => 0,
+        }
+        Option.Some((value, data_str, schema, created, expires_o))
+    } catch {
+        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let parsed = match parsed {
+        .Some(p) => p,
+        .None => {
+            remove_quiet(path)
+            return Option.None
+        },
+    }
+    let (value, data_str, schema, created_s, expires_opt) = parsed
+    let exp_s = match expires_opt {
+        .Some(e) => e,
+        .None => std.u64.MAX,
+    }
+    let exp_s = match policy.ttl_s {
+        .Some(t) => {
+            let p = sat_add_u64(created_s, t)
+            if p < exp_s {
+                p
+            } else {
+                exp_s
+            }
+        }
+        .None => exp_s,
+    }
+    let expired = if schema != 2 || created_s == 0 {
+        true
+    } else if exp_s == std.u64.MAX {
+        false
+    } else {
+        let now_s = wall_seconds(std.sys.Clock.wall().ns)
+        now_s >= exp_s
+    }
+    if expired {
+        remove_quiet(path)
+        return Option.None
+    }
+    let expires_ns = if exp_s == std.u64.MAX {
+        std.i64.MAX
+    } else {
+        secs_to_ns(exp_s)
+    }
+    Option.Some(DiskHit { value, data: data_str, created_ns: secs_to_ns(created_s), expires_ns })
+}
+
+priv fn store(mut c: Cache, key: str, move data_json: str, policy: Policy) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let created_s = wall_seconds(now_ns)
+    let expires_s: Option<u64> = match policy.ttl_s {
+        .Some(t) => Option.Some(sat_add_u64(created_s, t)),
+        .None => Option.None,
+    }
+    let expires_ns: i64 = match policy.ttl_s {
+        .Some(t) => sat_add_ns(now_ns, t),
+        .None => std.i64.MAX,
+    }
+    match policy.place {
+        .Memory => {}
+        .Temp => write_disk(c.temp_dir, key, data_json, created_s, expires_s),
+        .Persistent => write_disk(c.persistent_dir, key, data_json, created_s, expires_s),
+    }
+    c.entries.insert(key.clone(), MemEntry { data: data_json, created_ns: now_ns, expires_ns })
+}
+
+priv fn write_disk(dir: str, key: str, data_json: str, created_s: u64, expires_s: Option<u64>) needs { std.sys.Fs } {
+    let out = std.text.with_capacity(data_json.len() + 64)
+    std.text.push(mut out, "{\"created\":")
+    std.text.push_u64(mut out, created_s)
+    std.text.push(mut out, ",\"expires\":")
+    match expires_s {
+        .Some(e) => std.text.push_u64(mut out, e),
+        .None => std.text.push(mut out, "null"),
+    }
+    std.text.push(mut out, ",\"schema\":2,\"data\":")
+    std.text.push(mut out, data_json)
+    std.text.push(mut out, "}")
+    write_file(dir, key, out)
+}
+
+/// Replaces the file `name` in `dir`, creating the directory first when it's missing.
+priv fn write_file(dir: str, name: str, out: str) needs { std.sys.Fs } {
+    let path = std.path.join(dir, name)
+    let first_err: Option<std.sys.IoKind> = try {
+        std.sys.Fs.write_atomic(path, out)?
+        Option.None
+    } catch {
+        std.sys.IoError { kind, .. } => Option.Some(kind),
+    }
+    if first_err is .Some(k) {
+        let missing = match k {
+            .NotFound => true,
+            _ => false,
+        }
+        if missing {
+            let made: bool = try {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if made {
+                let _ = try {
+                    std.sys.Fs.write_atomic(path, out)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn invalidate_impl(mut c: Cache, key: str) needs { std.sys.Fs } {
+    let _ = c.entries.remove(key)
+    if Cache.valid_key(key) {
+        remove_quiet(std.path.join(c.temp_dir, key))
+        remove_quiet(std.path.join(c.persistent_dir, key))
+    }
+    if c.ignore { return }
+    if c.facts is .None { c.facts = .Some(read_facts(c.persistent_dir)) }
+    if c.facts is .Some(facts) {
+        let kept: Vec<Fact> = []
+        let dropped = false
+        for fact in facts {
+            if fact.key == key {
+                dropped = true
+            } else {
+                kept.push(Fact { key: fact.key.clone(), stamp: fact.stamp.clone(), json: fact.json.clone() })
+            }
+        }
+        if dropped {
+            c.facts = .Some(kept)
+            c.facts_changed = true
+        }
+    }
+}
+
+priv fn remove_dir_files(dir: str, location: str) -> u64 needs { std.sys.Fs, std.Log } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match listed {
+        .Some(v) => v,
+        .None => return 0,
+    }
+    let count: u64 = 0
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        match entry.kind {
+            .File => {
+                let ok: bool = try {
+                    std.sys.Fs.remove(path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok {
+                    count += 1
+                    std.Log.log(.Info, "invalidateAll", "Removed ${location} cache file: ${path}")
+                }
+            }
+            .Dir => {
+                count += remove_dir_files(path, location)
+            }
+            .Symlink => {
+                let target: Option<std.sys.FileKind> = try {
+                    Option.Some(std.sys.Fs.stat(path)?.kind)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                let is_file = match target {
+                    .Some(std.sys.FileKind.File) => true,
+                    _ => false,
+                }
+                if is_file {
+                    let ok: bool = try {
+                        std.sys.Fs.remove(path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if ok {
+                        count += 1
+                        std.Log.log(.Info, "invalidateAll", "Removed ${location} cache file: ${path}")
+                    }
+                }
+            }
+            .Other => {}
+        }
+    }
+    count
+}

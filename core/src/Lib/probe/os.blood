@@ -1,0 +1,837 @@
+/// Operating system, kernel, processor, memory and session readouts; those for macOS and Windows are in `native.blood`.
+namespace drac.probe.os
+
+// ---------- byte helpers ----------
+
+/// True for a CPU entry name like `cpu0` or `cpu11` (digits only after `cpu`).
+priv fn is_cpu_name(name: str) -> bool {
+    if !name.starts_with("cpu") || name.len() <= 3 { return false }
+    let i = 3
+    while i < name.len() {
+        let c = name.byte(i)
+        if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// True when `b[start..end]` begins with the ASCII `prefix`.
+priv fn bytes_starts_with(b: [u8], start: u64, end: u64, prefix: str) -> bool {
+    let pl = prefix.len()
+    if end - start < pl { return false }
+    let i = 0
+    while i < pl {
+        if b[start + i] != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// True when `s` is exactly `want`.
+priv fn bytes_eq(s: [u8], want: str) -> bool {
+    if s.len() != want.len() { return false }
+    bytes_starts_with(s, 0, s.len(), want)
+}
+
+/// Removes matching surrounding double or single quotes from `b[from..to]`.
+priv fn strip_quotes(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    if to - from >= 2 {
+        let first = b[from]
+        let last = b[to - 1]
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return (from + 1, to - 1)
+        }
+    }
+    (from, to)
+}
+
+/// Trims trailing space, tab, newline and carriage return from `b[from..to]`.
+priv fn trim_tail_ws(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let end = to
+    while end > from {
+        let c = b[end - 1]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    (from, end)
+}
+
+/// Validates and copies a byte slice into a `str`.
+priv fn bytes_to_str(s: [u8]) -> str fails { drac.Error } {
+    std.text.from_utf8_slice(s) catch {
+        std.Malformed { .. } => fail drac.Error.new(.ParseError, "Invalid UTF-8 in system file")
+    }
+}
+
+/// Parses a strict signed 32-bit decimal (`std::from_chars` rules: optional `-`, digits only).
+priv fn parse_i32_strict(s: [u8]) -> Option<i32> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let neg: bool = false
+    let i: u64 = 0
+    if s[0] == '-' {
+        neg = true
+        i = 1
+        if n == 1 { return .None }
+    }
+    let acc: i64 = 0
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10 + (c - '0').to_i64()
+        i += 1
+        if neg {
+            if acc > 2147483648 { return .None }
+        } else if acc > 2147483647 {
+            return .None
+        }
+    }
+    if neg { .Some((0 - acc).to_i32()) } else { .Some(acc.to_i32()) }
+}
+
+/// Parses a strict unsigned 8-bit decimal (`std::from_chars` rules: digits only, 0..255).
+priv fn parse_u8_strict(s: [u8]) -> Option<u8> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10 + (c - '0').to_u64()
+        if acc > 255 { return .None }
+        i += 1
+    }
+    .Some(acc.to_u8())
+}
+
+// ---------- file helpers ----------
+
+/// Opens a file read-only, close-on-exec.
+priv fn open_ro(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+}
+
+/// The OS text for an errno code, as `std::error_code::message()` gives it.
+priv fn errno_text(code: i32) -> str {
+    std.os.Errno { code: code }.message()
+}
+
+/// Reads `fd` from its current offset to end into `b`. A read error ends the read with what arrived.
+priv fn read_to_end(fd: view std.os.Fd, mut b: std.bytes.Bytes) needs { std.os.Libc } {
+    let bfd = std.os.Fd.borrow(fd)
+    let got = b.read_from_borrowed_fd(bfd, 1024) catch { std.os.Errno { .. } => 0 }
+    if got == 0 || got < 1024 { return }
+    while true {
+        let bfd2 = std.os.Fd.borrow(fd)
+        let more = b.read_from_borrowed_fd(bfd2, 1024) catch { std.os.Errno { .. } => 0 }
+        if more == 0 { break }
+    }
+}
+
+/// Reads the first line of a small file into `buf`, trimming trailing ` \t\n\r`.
+/// Answers `(ok, len)`: `ok` is false when the file cannot be opened or read, or is empty.
+pub fn read_line_trimmed(path: str, mut buf: [u8]) -> (bool, u64) needs { std.os.Libc } {
+    let fd = open_ro(path) catch { std.os.Errno { .. } => return (false, 0) }
+    defer std.os.close_quiet(move fd)
+    let b = std.os.Fd.borrow(fd)
+    let got = std.os.BorrowedFd.read(b, mut buf) catch { std.os.Errno { .. } => return (false, 0) }
+    if got == 0 { return (false, 0) }
+    let end = 0
+    while end < got && buf[end] != '\n' { end += 1 }
+    let (_, trimmed) = trim_tail_ws(buf, 0, end)
+    (true, trimmed)
+}
+
+// ---------- /etc/os-release ----------
+
+/// Parses `/etc/os-release` text the way `GetOperatingSystem` does.
+priv fn parse_os_release(b: [u8]) -> drac.OsInfo fails { drac.Error } {
+    let name_s: u64 = 0
+    let name_e: u64 = 0
+    let ver_s: u64 = 0
+    let ver_e: u64 = 0
+    let id_s: u64 = 0
+    let id_e: u64 = 0
+    let len = b.len()
+    let pos: u64 = 0
+    while pos < len {
+        let ls = pos
+        let le = ls
+        while le < len && b[le] != '\n' { le += 1 }
+        if bytes_starts_with(b, ls, le, "NAME=") {
+            let (s, e) = strip_quotes(b, ls + 5, le)
+            name_s = s
+            name_e = e
+        } else if bytes_starts_with(b, ls, le, "VERSION=") {
+            let (s, e) = strip_quotes(b, ls + 8, le)
+            ver_s = s
+            ver_e = e
+        } else if bytes_starts_with(b, ls, le, "ID=") {
+            let (s, e) = strip_quotes(b, ls + 3, le)
+            id_s = s
+            id_e = e
+        } else if bytes_starts_with(b, ls, le, "PRETTY_NAME=") && name_e == name_s {
+            let (s, e) = strip_quotes(b, ls + 12, le)
+            name_s = s
+            name_e = e
+        } else if bytes_starts_with(b, ls, le, "VERSION_ID=") && ver_e == ver_s {
+            let (s, e) = strip_quotes(b, ls + 11, le)
+            ver_s = s
+            ver_e = e
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+    if id_e == id_s {
+        fail drac.Error.new(.NotFound, "ID not found in /etc/os-release")
+    }
+    if name_e == name_s {
+        fail drac.Error.new(.NotFound, "NAME or PRETTY_NAME not found in /etc/os-release")
+    }
+    let name = bytes_to_str(b[name_s..name_e])?
+    let version = if ver_e > ver_s { bytes_to_str(b[ver_s..ver_e])? } else { "" }
+    let id = bytes_to_str(b[id_s..id_e])?
+    drac.OsInfo { name, version, id }
+}
+
+/// Parses `/etc/os-release` text the way `GetDistroID` does.
+priv fn parse_distro_id(b: [u8]) -> str fails { drac.Error } {
+    let len = b.len()
+    let pos: u64 = 0
+    while pos < len {
+        let ls = pos
+        let le = ls
+        while le < len && b[le] != '\n' { le += 1 }
+        if bytes_starts_with(b, ls, le, "ID=") {
+            let (s, e) = strip_quotes(b, ls + 3, le)
+            if e == s {
+                fail drac.Error.new(.ParseError, "ID value is empty or only quotes in /etc/os-release")
+            }
+            return bytes_to_str(b[s..e])?
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+    fail drac.Error.new(.NotFound, "ID line not found in /etc/os-release")
+}
+
+/// Reads `/etc/os-release` into a fresh byte buffer.
+priv fn read_os_release() -> std.bytes.Bytes needs { std.os.Libc } fails { drac.Error } {
+    let fd = open_ro("/etc/os-release") catch {
+        std.os.Errno { .. } => fail drac.Error.new(.NotFound, "Failed to open /etc/os-release")
+    }
+    defer std.os.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(1024)
+    read_to_end(fd, mut b)
+    b
+}
+
+pub fn os_info() -> drac.OsInfo needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.os_info()? }
+    let b = read_os_release()?
+    parse_os_release(b.view_of())?
+}
+
+pub fn distro_id() -> str needs { std.os.Libc } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.distro_id() }
+    let b = read_os_release()?
+    parse_distro_id(b.view_of())?
+}
+
+// ---------- kernel ----------
+
+pub fn kernel() -> str needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.kernel()? }
+    let name = std.os.UtsName { bytes: [0; 1536] }
+    let r = provide { std.os.UnameSys } { std.os.UnameSys.uname(mut name) }
+    if r != 0 {
+        fail drac.Error.new(.InternalError, "uname() failed")
+    }
+    let start: u64 = 130
+    let end = start
+    while end < start + 65 && name.bytes[end] != 0 { end += 1 }
+    if end == start {
+        fail drac.Error.new(.ParseError, "uname() returned empty kernel release string")
+    }
+    bytes_to_str(name.bytes[start..end])?
+}
+
+// ---------- host ----------
+
+/// One DMI product identifier read: `ok` with `value`, or a failure `message`.
+priv struct DmiLine {
+    ok: bool
+    value: str
+    message: str
+}
+
+/// Opens a DMI identifier file, mapping `EACCES` to `PermissionDenied` as the C++ does.
+priv fn dmi_open_error(path: str, code: i32) -> drac.Error {
+    if code == std.os.EACCES {
+        return drac.Error.new(.PermissionDenied, "Permission denied when opening DMI product identifier file '${path}'")
+    }
+    drac.Error.new(.NotFound, "Failed to open DMI product identifier file '${path}'")
+}
+
+priv const DMI_DIR: str = "/sys/class/dmi/id/"
+
+/// Reads the first line of a file in `DMI_DIR`, without trimming.
+priv fn read_dmi_line(path: str) -> DmiLine needs { std.os.Libc } {
+    // Where the documented path links to, which is quicker to open.
+    let direct = "/sys/devices/virtual/dmi/id/${path[DMI_DIR.len()..]}"
+    let fd = open_ro(direct) catch {
+        std.os.Errno { .. } => open_ro(path) catch {
+            std.os.Errno { code } => {
+                let e = dmi_open_error(path, code)
+                return DmiLine { ok: false, value: "", message: e.message }
+            }
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(256)
+    read_to_end(fd, mut b)
+    let bytes = b.view_of()
+    let len = bytes.len()
+    let end = 0
+    while end < len && bytes[end] != '\n' { end += 1 }
+    if end == 0 {
+        return DmiLine { ok: false, value: "", message: dmi_empty(path) }
+    }
+    let value = bytes_to_str(bytes[0..end]) catch {
+        drac.Error { message, .. } => return DmiLine { ok: false, value: "", message: message }
+    }
+    DmiLine { ok: true, value, message: "" }
+}
+
+priv const DMI_FAMILY: str = "/sys/class/dmi/id/product_family"
+priv const DMI_NAME: str = "/sys/class/dmi/id/product_name"
+
+pub fn host() -> str needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.host()? }
+    let primary = read_dmi_line(DMI_FAMILY)
+    if primary.ok { return primary.value }
+    let fallback = read_dmi_line(DMI_NAME)
+    if fallback.ok { return fallback.value }
+    fail no_host(primary.message, fallback.message)
+}
+
+priv fn no_host(primary: str, fallback: str) -> drac.Error {
+    drac.Error.new(
+        .NotFound,
+        "Failed to get host identifier. Primary ('${DMI_FAMILY}'): ${primary}. Fallback ('${DMI_NAME}'): ${fallback}"
+    )
+}
+
+/// The error `host` gives on a machine whose maker left both names empty.
+pub fn unnamed_host() -> drac.Error {
+    if std.os.target() is .Windows { return drac.Error.new(.NotFound, "Failed to get system family or product name from BIOS registry") }
+    no_host(dmi_empty(DMI_FAMILY), dmi_empty(DMI_NAME))
+}
+
+priv fn dmi_empty(path: str) -> str { "DMI product identifier file ('${path}') is empty" }
+
+/// The names in an open directory, in the kernel's order. A small buffer: `std`'s listing clears 32 KiB.
+pub fn names_in(directory: i32) -> Vec<str> needs { std.os.Libc } {
+    let names: Vec<str> = []
+    let buf: [u8; 2048] = [0; 2048]
+    provide { std.os.FdAtSys } {
+        while true {
+            let got = std.os.getdents64(directory, mut buf) catch { std.os.Errno { .. } => break }
+            if got <= 0 { break }
+            // struct linux_dirent64: inode and offset (8 bytes each), record length (2), type (1), name.
+            let end = got.to_u64()
+            let at: u64 = 0
+            while at + 19 < end {
+                let size = buf[at + 16].to_u64() | (buf[at + 17].to_u64() << 8)
+                if size < 20 || at + size > end { break }
+                let last = at + 19
+                while last < at + size && buf[last] != 0 { last += 1 }
+                let name: Option<str> = try { .Some(std.text.from_utf8_slice(buf[at + 19..last])?) } catch { std.Malformed { .. } => .None }
+                if name is .Some(n) && n != "." && n != ".." { names.push(n) }
+                at += size
+            }
+        }
+    }
+    names
+}
+
+// ---------- CPU model ----------
+
+/// Scans one `/proc/cpuinfo` line for the model key and returns its trimmed value range.
+priv fn scan_cpu_line(b: [u8], ls: u64, le: u64) -> Option<(u64, u64)> {
+    let colon = ls
+    let has_colon = false
+    while colon < le {
+        if b[colon] == ':' {
+            has_colon = true
+            break
+        }
+        colon += 1
+    }
+    if !has_colon { return .None }
+    if !(bytes_starts_with(b, ls, colon, "model name") || bytes_starts_with(b, ls, colon, "Hardware") || bytes_starts_with(b, ls, colon, "Model")) {
+        return .None
+    }
+    let v = colon + 1
+    while v < le && (b[v] == ' ' || b[v] == '\t') { v += 1 }
+    if v >= le { return .None }
+    let (s, e) = trim_tail_ws(b, v, le)
+    .Some((s, e))
+}
+
+pub fn cpu_model() -> str needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.cpu_model()? }
+    let brand = drac.libc.CpuBrand { text: [0; 48] }
+    let known = drac.libc.Sys.cpu_brand(mut brand)
+    if known == 0 { fail drac.Error.new(.NotSupported, "CPU does not support brand string") }
+    if known == 1 {
+        let len: u64 = 0
+        while len < 48 && brand.text[len] != 0 { len += 1 }
+        let (_, end) = trim_tail_ws(brand.text, 0, len)
+        if end == 0 { fail drac.Error.new(.InternalError, "Failed to get CPU model string via CPUID") }
+        return bytes_to_str(brand.text[0..end])?
+    }
+    let fd = open_ro("/proc/cpuinfo") catch {
+        std.os.Errno { .. } => fail drac.Error.new(.NotSupported, "CPU model is not exposed by this Linux architecture")
+    }
+    defer std.os.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(512)
+    let line_start: u64 = 0
+    while true {
+        let bfd = std.os.Fd.borrow(fd)
+        let got = b.read_from_borrowed_fd(bfd, 512) catch {
+            std.os.Errno { .. } => fail drac.Error.new(.NotSupported, "CPU model is not exposed by this Linux architecture")
+        }
+        if got == 0 { break }
+        let bytes = b.view_of()
+        let len = bytes.len()
+        let nl = line_start
+        while nl < len {
+            let p = nl
+            let found = false
+            while p < len {
+                if bytes[p] == '\n' {
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found { break }
+            match scan_cpu_line(bytes, nl, p) {
+                .Some(r) => {
+                    if r.1 == r.0 {
+                        fail drac.Error.new(.InternalError, "Failed to get CPU model string via CPUID")
+                    }
+                    return bytes_to_str(bytes[r.0..r.1])?
+                }
+                .None => {}
+            }
+            nl = p + 1
+        }
+        line_start = nl
+    }
+    let bytes = b.view_of()
+    if line_start < bytes.len() {
+        match scan_cpu_line(bytes, line_start, bytes.len()) {
+            .Some(r) => {
+                if r.1 == r.0 {
+                    fail drac.Error.new(.InternalError, "Failed to get CPU model string via CPUID")
+                }
+                return bytes_to_str(bytes[r.0..r.1])?
+            }
+            .None => {}
+        }
+    }
+    fail drac.Error.new(.NotSupported, "CPU model is not exposed by this Linux architecture")
+}
+
+// ---------- CPU cores ----------
+
+/// Parses a kernel CPU list such as `0-11` or `0,2-3` into ascending indices.
+/// Refuses malformed, unsorted, duplicate or oversized lists so the caller can fall back.
+priv fn parse_cpu_list(s: [u8], mut out: Vec<u64>) -> bool {
+    let n = s.len()
+    if n == 0 { return true }
+    let i: u64 = 0
+    let has_prev = false
+    let prev: u64 = 0
+    while i < n {
+        if s[i] < '0' || s[i] > '9' { return false }
+        let a: u64 = 0
+        while i < n && s[i] >= '0' && s[i] <= '9' {
+            if a > 100000000 { return false }
+            a = a * 10 + (s[i] - '0').to_u64()
+            i += 1
+        }
+        if a > 65535 { return false }
+        let b = a
+        if i < n && s[i] == '-' {
+            i += 1
+            if i >= n || s[i] < '0' || s[i] > '9' { return false }
+            b = 0
+            while i < n && s[i] >= '0' && s[i] <= '9' {
+                if b > 100000000 { return false }
+                b = b * 10 + (s[i] - '0').to_u64()
+                i += 1
+            }
+            if b > 65535 || b < a { return false }
+        }
+        if has_prev && a <= prev { return false }
+        if out.len() + (b - a + 1) > 65536 { return false }
+        let v = a
+        while v <= b {
+            out.push(v)
+            v += 1
+        }
+        has_prev = true
+        prev = b
+        if i < n {
+            if s[i] != ',' { return false }
+            i += 1
+            if i >= n { return false }
+        }
+    }
+    true
+}
+
+/// Reads `/sys/devices/system/cpu/online`; `None` when it cannot be read or parsed.
+/// Different after every boot: when sysfs was mounted, or else the kernel's random boot id.
+pub fn boot_mark() -> Option<str> needs { std.sys.Fs, std.os.Libc, drac.libc.Sys } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.boot_mark() }
+    let mounted: Option<i64> = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/sys"))?
+        // Inode 1 is a mounted sysfs. A clock before 2001 started from zero and may repeat itself.
+        if st.inode == 1 && st.changed.ns > 1_000_000_000_000_000_000 { .Some(st.changed.ns) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+    if mounted is .Some(ns) { return .Some("$ns") }
+    line_of("/proc/sys/kernel/random/boot_id")
+}
+
+/// The CPUs this program may run on.
+pub struct UsableCpus {
+    pub mask: str
+    pub count: u64
+}
+
+pub fn usable_cpus() -> Option<UsableCpus> needs { drac.libc.Sys } {
+    if std.os.target() is .MacOs | .Windows { return .None }
+    let set = drac.libc.CpuSet { bits: [0; 16] }
+    let failed = try { drac.libc.Sys.sched_getaffinity(0, 128, mut set)? != 0 } catch { std.os.Errno { .. } => true }
+    if failed { return .None }
+    let mask = std.text.with_capacity(64)
+    let count: u64 = 0
+    for word in set.bits {
+        std.text.push_hex_u64(mut mask, word, 1)
+        mask.push(".")
+        count += word.popcount()
+    }
+    .Some(UsableCpus { mask, count })
+}
+
+/// The CPUs in use, as the kernel lists them (`0-15`).
+pub fn online_cpus() -> Option<str> needs { std.os.Libc } {
+    if std.os.target() is .MacOs | .Windows { return .None }
+    line_of("/sys/devices/system/cpu/online")
+}
+
+priv fn line_of(path: str) -> Option<str> needs { std.os.Libc } {
+    let buf: [u8; 256] = [0; 256]
+    let (ok, len) = read_line_trimmed(path, mut buf)
+    // A full buffer may hold only part of the line.
+    if !ok || len == 0 || len >= 255 { return .None }
+    let text = std.text.from_utf8_slice(buf[0..len]) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn read_online_list() -> Option<Vec<u64>> needs { std.os.Libc } {
+    let fd = open_ro("/sys/devices/system/cpu/online") catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(128)
+    read_to_end(fd, mut b)
+    let bytes = b.view_of()
+    let (_, end) = trim_tail_ws(bytes, 0, bytes.len())
+    let out: Vec<u64> = []
+    if !parse_cpu_list(bytes[0..end], mut out) { return .None }
+    .Some(out)
+}
+
+/// Reads the physical package and core ids for one CPU directory.
+priv fn cpu_topology(base: str, mut buf: [u8]) -> (i32, i32) needs { std.os.Libc } fails { drac.Error } {
+    let (pk_ok, pk_len) = read_line_trimmed("${base}/topology/physical_package_id", mut buf)
+    let pkg_opt: Option<i32> = if pk_ok { parse_i32_strict(buf[0..pk_len]) } else { .None }
+    let (co_ok, co_len) = read_line_trimmed("${base}/topology/core_id", mut buf)
+    if !pk_ok || !co_ok {
+        fail drac.Error.new(.NotSupported, "Linux does not expose physical CPU topology")
+    }
+    let core_opt = parse_i32_strict(buf[0..co_len])
+    let .Some(pkg) = pkg_opt else {
+        fail drac.Error.new(.NotSupported, "Linux returned unknown physical CPU topology")
+    }
+    let .Some(core) = core_opt else {
+        fail drac.Error.new(.NotSupported, "Linux returned unknown physical CPU topology")
+    }
+    if pkg < 0 || core < 0 {
+        fail drac.Error.new(.NotSupported, "Linux returned unknown physical CPU topology")
+    }
+    (pkg, core)
+}
+
+/// Physical cores among `cpus`, from one sibling list per core; `None` when a list is missing or odd.
+priv fn count_cores(cpus: Vec<u64>, mut buf: [u8]) -> Option<u64> needs { std.os.Libc } {
+    if cpus.len() == 0 { return .None }
+    // Refuse what the per-CPU walk refuses: a kernel that doesn't know its topology.
+    let known = try { let _ = cpu_topology("/sys/devices/system/cpu/cpu${cpus[0]}", mut buf)?; true } catch { drac.Error { .. } => false }
+    if !known { return .None }
+    let seen: Vec<bool> = Vec.filled(cpus[cpus.len() - 1] + 1, false)
+    let physical: u64 = 0
+    for cpu in cpus {
+        if seen[cpu] { continue }
+        let (ok, len) = read_line_trimmed("/sys/devices/system/cpu/cpu${cpu}/topology/thread_siblings_list", mut buf)
+        let siblings: Vec<u64> = []
+        if !ok || len == 0 || !parse_cpu_list(buf[0..len], mut siblings) || !siblings.contains(cpu) { return .None }
+        for s in siblings {
+            if s < seen.len() { seen[s] = true }
+        }
+        physical += 1
+    }
+    .Some(physical)
+}
+
+pub fn cpu_cores() -> drac.CpuCores needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.cpu_cores()? }
+    let pairs: Vec<(i32, i32)> = []
+    let logical: u64 = 0
+    let buf: [u8; 128] = [0; 128]
+    match read_online_list() {
+        .Some(cpus) => {
+            if count_cores(cpus, mut buf) is .Some(physical) {
+                return drac.CpuCores { physical, logical: cpus.len() }
+            }
+            for idx in move cpus {
+                let base = "/sys/devices/system/cpu/cpu${idx}"
+                let (pkg, core) = cpu_topology(base, mut buf)?
+                if !pairs.contains((pkg, core)) { pairs.push((pkg, core)) }
+                logical += 1
+            }
+        }
+        .None => {
+            let dir = std.os.DirFd.open_dir("/sys/devices/system/cpu") catch {
+                std.os.Errno { code } => fail drac.Error.new(.IoError, "Cannot enumerate CPU topology: ${errno_text(code)}")
+            }
+            defer std.os.DirFd.close_quiet(move dir)
+            let bdir = std.os.DirFd.borrow_dir(dir)
+            let entries = std.os.BorrowedDirFd.list_dir(bdir) catch {
+                std.os.Errno { code } => fail drac.Error.new(.IoError, "Cannot enumerate CPU topology: ${errno_text(code)}")
+            }
+            for e in move entries {
+                if !is_cpu_name(e.name) { continue }
+                let base = "/sys/devices/system/cpu/${e.name}"
+                let (on_ok, on_len) = read_line_trimmed("${base}/online", mut buf)
+                if on_ok && on_len == 1 && buf[0] == '0' { continue }
+                let (pkg, core) = cpu_topology(base, mut buf)?
+                if !pairs.contains((pkg, core)) { pairs.push((pkg, core)) }
+                logical += 1
+            }
+        }
+    }
+    if logical == 0 || pairs.len() == 0 {
+        fail drac.Error.new(.NotFound, "No online processors found")
+    }
+    if logical > 65535 || pairs.len() > 65535 {
+        fail drac.Error.new(.ResourceExhausted, "Processor count exceeds the public API range")
+    }
+    drac.CpuCores { physical: pairs.len(), logical }
+}
+
+// ---------- memory and uptime ----------
+
+/// The kB value of the `/proc/meminfo` line starting with `key`, in bytes.
+priv fn meminfo_bytes(b: [u8], key: str) -> Option<u64> {
+    let ls: u64 = 0
+    while ls < b.len() {
+        let le = ls
+        while le < b.len() && b[le] != '\n' { le += 1 }
+        // A line without its newline may be cut short.
+        if le == b.len() { return .None }
+        if bytes_starts_with(b, ls, le, key) {
+            let i = ls + key.len()
+            while i < le && b[i] == ' ' { i += 1 }
+            let start = i
+            let kb: u64 = 0
+            while i < le && b[i] >= '0' && b[i] <= '9' && kb < 1_000_000_000_000 {
+                kb = kb * 10 + (b[i] - '0').to_u64()
+                i += 1
+            }
+            return if i > start { .Some(kb * 1024) } else { .None }
+        }
+        ls = le + 1
+    }
+    .None
+}
+
+/// What programs hold, by the kernel's `MemAvailable`: cache it can drop is not in use.
+priv fn memory_by_available() -> Option<drac.Usage> needs { std.os.Libc } {
+    let fd = open_ro("/proc/meminfo") catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    // The two lines are among the first three.
+    let buf: [u8; 256] = [0; 256]
+    let got = std.os.BorrowedFd.read(std.os.Fd.borrow(fd), mut buf) catch { std.os.Errno { .. } => return .None }
+    let total = meminfo_bytes(buf[0..got], "MemTotal:")?
+    let available = meminfo_bytes(buf[0..got], "MemAvailable:")?
+    if available > total { return .None }
+    .Some(drac.Usage { used: total - available, total })
+}
+
+pub fn memory() -> drac.Usage needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.memory()? }
+    if memory_by_available() is .Some(usage) { return usage }
+    // Kernels before 3.14 don't say what is available.
+    let info = drac.libc.sysinfo() catch {
+        std.os.Errno { .. } => fail drac.Error.new(.ApiUnavailable, "sysinfo call failed")
+    }
+    if info.mem_unit == 0 {
+        fail drac.Error.new(.PlatformSpecific, "sysinfo.mem_unit is 0, cannot calculate memory")
+    }
+    let unit = info.mem_unit.to_u64()
+    let total = info.total_ram.wrapping_mul(unit)
+    let free = info.free_ram.wrapping_add(info.buffer_ram)
+    let used = info.total_ram.wrapping_sub(free).wrapping_mul(unit)
+    drac.Usage { used, total }
+}
+
+pub fn uptime() -> u64 needs { drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.uptime()? }
+    let info = drac.libc.sysinfo() catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code: code }
+            fail drac.Error.new(.InternalError, "sysinfo() failed: ${e.message()} (errno ${code})")
+        }
+    }
+    if info.uptime <= 0 { return 0 }
+    info.uptime.to_u64()
+}
+
+// ---------- desktop environment and shell ----------
+
+pub fn desktop() -> str needs { std.sys.Env, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.desktop()? }
+    if std.sys.Env.var("XDG_CURRENT_DESKTOP") is .Some(v) {
+        let i = 0
+        while i < v.len() {
+            if v.byte(i) == ':' { return v[0..i].clone() }
+            i += 1
+        }
+        return v
+    }
+    if std.sys.Env.var("DESKTOP_SESSION") is .Some(v) { return v }
+    fail drac.Error.new(.ApiUnavailable, "Failed to get desktop session: Environment variable not found")
+}
+
+pub fn shell() -> str needs { std.sys.Env, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.shell()? }
+    let .Some(path) = std.sys.Env.var("SHELL") else {
+        fail drac.Error.new(.NotFound, "Environment variable not found")
+    }
+    match path {
+        "/usr/bin/bash" => "Bash"
+        "/usr/bin/zsh" => "Zsh"
+        "/usr/bin/fish" => "Fish"
+        "/usr/bin/nu" => "Nushell"
+        "/usr/bin/sh" => "SH"
+        _ => {
+            let i = path.len()
+            while i > 0 {
+                if path.byte(i - 1) == '/' { return path[i..].clone() }
+                i -= 1
+            }
+            path
+        }
+    }
+}
+
+// ---------- battery ----------
+
+pub fn battery() -> drac.Battery needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.battery()? }
+    let dir = "/sys/class/power_supply"
+    let dir_fd = std.os.DirFd.open_dir(dir) catch {
+        std.os.Errno { .. } => fail drac.Error.new(.NotFound, "Power supply directory not found")
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let bdir = std.os.DirFd.borrow_dir(dir_fd)
+    let entries = std.os.BorrowedDirFd.list_dir(bdir) catch {
+        std.os.Errno { .. } => fail drac.Error.new(.NotFound, "No battery found in power supply directory")
+    }
+    let buf: [u8; 128] = [0; 128]
+    let battery_path = for e in move entries {
+        let base = "${dir}/${e.name}"
+        let (ok, len) = read_line_trimmed("${base}/type", mut buf)
+        if ok && bytes_eq(buf[0..len], "Battery") { break base }
+    } else { "" }
+    if battery_path.is_empty() {
+        fail drac.Error.new(.NotFound, "No battery found in power supply directory")
+    }
+
+    let (cap_ok, cap_len) = read_line_trimmed("${battery_path}/capacity", mut buf)
+    let percentage: Option<u8> = if cap_ok { parse_u8_strict(buf[0..cap_len]) } else { .None }
+
+    let (st_ok, st_len) = read_line_trimmed("${battery_path}/status", mut buf)
+    let status: drac.BatteryStatus = if st_ok {
+        let s = buf[0..st_len]
+        if bytes_eq(s, "Charging") {
+            .Charging
+        } else if bytes_eq(s, "Discharging") {
+            .Discharging
+        } else if bytes_eq(s, "Full") {
+            .Full
+        } else if bytes_eq(s, "Not charging") {
+            if percentage is .Some(p) && p == 100 { .Full } else { .Discharging }
+        } else {
+            .Unknown
+        }
+    } else {
+        .Unknown
+    }
+
+    if status != .Charging && status != .Discharging {
+        return drac.Battery { status: status, percentage: percentage, seconds_remaining: .None }
+    }
+
+    let file = if status == .Discharging { "time_to_empty_now" } else { "time_to_full_now" }
+    let (tm_ok, tm_len) = read_line_trimmed("${battery_path}/${file}", mut buf)
+    let remaining: Option<u64> = if tm_ok {
+        if parse_i32_strict(buf[0..tm_len]) is .Some(t) && t > 0 { .Some(t.to_u64()) } else { .None }
+    } else {
+        .None
+    }
+    drac.Battery { status: status, percentage: percentage, seconds_remaining: remaining }
+}
+
+// ---------- date ----------
+
+/// `st`, `nd`, `rd` or `th` for a day of the month.
+priv fn day_suffix(day: u64) -> str {
+    if day >= 11 && day <= 13 {
+        "th"
+    } else if day % 10 == 1 {
+        "st"
+    } else if day % 10 == 2 {
+        "nd"
+    } else if day % 10 == 3 {
+        "rd"
+    } else {
+        "th"
+    }
+}
+
+/// Today in local time, such as `December 23rd`.
+pub fn date() -> str needs { std.sys.Clock } fails { drac.Error } {
+    let dt = std.time.local(std.time.Timestamp { ns: std.time.wall_ns() }) catch {
+        std.sys.IoError { .. } => fail drac.Error.new(.ParseError, "Failed to get local time")
+    }
+    let month = std.time.month_long(dt.date.month)
+    let day = dt.date.day.to_u64()
+    "${month} ${day}${day_suffix(day)}"
+}

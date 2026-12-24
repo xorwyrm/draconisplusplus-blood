@@ -1,0 +1,125 @@
+/// Log lines on stderr, in the C++ program's format.
+namespace drac.log
+
+/// ANSI styling for console text, as `logging::Style`.
+@derive(Copy, Eq, Show)
+pub struct Style {
+    pub color: drac.Color = .White
+    pub bold: bool = false
+    pub italic: bool = false
+    pub dim: bool = false
+}
+
+/// Wraps `text` in ANSI codes for `style`; the default style leaves it unchanged.
+pub fn stylize(text: str, style: Style) -> str {
+    let has_style = style.bold || style.italic || style.dim || !(style.color is .White)
+    if !has_style {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(text.len() + 32)
+    if style.bold {
+        out.push("\x1b[1m")
+    }
+    if style.italic {
+        out.push("\x1b[3m")
+    }
+    if style.dim {
+        out.push("\x1b[2m")
+    }
+    if !(style.color is .White) {
+        out.push("\x1b[38;5;")
+        std.text.push_u64(mut out, style.color.index().to_u64())
+        out.push("m")
+    }
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+/// The bold, coloured level name used in log lines.
+pub fn level_styled(level: std.log.Level) -> str {
+    match level {
+        .Trace => "\x1b[1m\x1b[38;5;5mTRACE\x1b[0m",
+        .Debug => "\x1b[1m\x1b[38;5;4mDEBUG\x1b[0m",
+        .Info => "\x1b[1m\x1b[38;5;2mINFO \x1b[0m",
+        .Warn => "\x1b[1m\x1b[38;5;3mWARN \x1b[0m",
+        .Error => "\x1b[1m\x1b[38;5;1mERROR\x1b[0m",
+    }
+}
+
+/// Whether the C++ logger sent this level to stderr; `Terminal` sends every record there.
+pub fn should_use_stderr(level: std.log.Level) -> bool {
+    level is .Warn || level is .Error
+}
+
+/// Logs a `drac.Error`'s message at `level`, as `logging::LogError`.
+pub fn log_error(level: std.log.Level, target: str, error: drac.Error) needs { std.Log } {
+    std.Log.log(level, target, error.message)
+}
+
+/// Writes records at `min` and above.
+pub layer Terminal(min: std.log.Level): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        level.severity() >= min.severity()
+    }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level.severity() < min.severity() {
+            return
+        }
+        let out = std.text.with_capacity(96)
+        std.text.push(mut out, "\x1b[2m\x1b[38;5;8m")
+        let dt: Option<std.time.DateTime> = try {
+            Option.Some(std.time.local(std.sys.Clock.wall())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if dt is .Some(d) {
+            std.time.push_civil(mut out, d, "%Y-%m-%dT%H:%M:%S")
+        } else {
+            std.text.push(mut out, "????-??-??T??:??:??")
+        }
+        std.text.push(mut out, "\x1b[0m ")
+        std.text.push(mut out, level_styled(level))
+        std.text.push(mut out, " \x1b[1m")
+        std.text.push(mut out, target)
+        std.text.push(mut out, "\x1b[0m: ")
+        std.text.push(mut out, msg)
+        if fields.len() > 0 {
+            std.text.push(mut out, ", ")
+            let first = true
+            for f in fields {
+                if !first {
+                    std.text.push(mut out, ", ")
+                }
+                first = false
+                std.text.push(mut out, "\x1b[1m")
+                std.text.push(mut out, f.key())
+                std.text.push(mut out, "\x1b[0m=")
+                match f {
+                    .Str(_, v) => std.text.push(mut out, v),
+                    .Int(_, v) => std.text.push_i64(mut out, v),
+                    .Uint(_, v) => std.text.push_u64(mut out, v),
+                    .Float(_, v) => std.text.push_f64_shortest_compact(mut out, v),
+                    .Bool(_, v) => std.text.push_bool(mut out, v),
+                }
+            }
+        }
+        std.text.push_byte(mut out, 10)
+        // Never stdout, which carries the output a script or status bar reads.
+        let _ = try {
+            std.sys.Stdio.write_err_bytes(out)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        Option.None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}

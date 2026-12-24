@@ -1,0 +1,52 @@
+/// Distro logos in ASCII art, with their colour escapes.
+namespace draconis.ui.ascii
+
+priv const LOGO_NIXOS: str = "\x1b[1m\x1b[38;5;12m          ▗▄▄▄       \x1b[38;5;14m▗▄▄▄▄    ▄▄▄▖\n\x1b[1m\x1b[38;5;12m          ▜███▙       \x1b[38;5;14m▜███▙  ▟███▛\n\x1b[1m\x1b[38;5;12m           ▜███▙       \x1b[38;5;14m▜███▙▟███▛\n\x1b[1m\x1b[38;5;12m            ▜███▙       \x1b[38;5;14m▜██████▛\n\x1b[1m\x1b[38;5;12m     ▟█████████████████▙ \x1b[38;5;14m▜████▛     \x1b[38;5;12m▟▙\n\x1b[1m\x1b[38;5;12m    ▟███████████████████▙ \x1b[38;5;14m▜███▙    \x1b[38;5;12m▟██▙\n\x1b[1m\x1b[38;5;14m           ▄▄▄▄▖           ▜███▙  \x1b[38;5;12m▟███▛\n\x1b[1m\x1b[38;5;14m          ▟███▛             ▜██▛ \x1b[38;5;12m▟███▛\n\x1b[1m\x1b[38;5;14m         ▟███▛               ▜▛ \x1b[38;5;12m▟███▛\n\x1b[1m\x1b[38;5;14m▟███████████▛                  \x1b[38;5;12m▟██████████▙\n\x1b[1m\x1b[38;5;14m▜██████████▛                  \x1b[38;5;12m▟███████████▛\n\x1b[1m\x1b[38;5;14m      ▟███▛ \x1b[38;5;12m▟▙               ▟███▛\n\x1b[1m\x1b[38;5;14m     ▟███▛ \x1b[38;5;12m▟██▙             ▟███▛\n\x1b[1m\x1b[38;5;14m    ▟███▛  \x1b[38;5;12m▜███▙           ▝▀▀▀▀\n\x1b[1m\x1b[38;5;14m    ▜██▛    \x1b[38;5;12m▜███▙ \x1b[38;5;14m▜██████████████████▛\n\x1b[1m\x1b[38;5;14m     ▜▛     \x1b[38;5;12m▟████▙ \x1b[38;5;14m▜████████████████▛\n\x1b[1m\x1b[38;5;12m           ▟██████▙       \x1b[38;5;14m▜███▙\n\x1b[1m\x1b[38;5;12m          ▟███▛▜███▙       \x1b[38;5;14m▜███▙\n\x1b[1m\x1b[38;5;12m         ▟███▛  ▜███▙       \x1b[38;5;14m▜███▙\n\x1b[1m\x1b[38;5;12m         ▝▀▀▀    ▀▀▀▀▘       \x1b[38;5;14m▀▀▀▘\x1b[0m"
+
+priv const LOGO_MACOS: str = "\x1b[1m\x1b[38;5;10m                     ..'\n\x1b[1m\x1b[38;5;10m                 ,xNMM.\n\x1b[1m\x1b[38;5;10m               .OMMMMo\n\x1b[1m\x1b[38;5;10m               lMM\"\n\x1b[1m\x1b[38;5;10m     .;loddo:.  .olloddol;.\n\x1b[1m\x1b[38;5;10m   cKMMMMMMMMMMNWMMMMMMMMMM0:\n\x1b[1m\x1b[38;5;11m .KMMMMMMMMMMMMMMMMMMMMMMMWd.\n\x1b[1m\x1b[38;5;11m XMMMMMMMMMMMMMMMMMMMMMMMX.\n\x1b[1m\x1b[38;5;9m;MMMMMMMMMMMMMMMMMMMMMMMM:\n\x1b[1m\x1b[38;5;9m:MMMMMMMMMMMMMMMMMMMMMMMM:\n\x1b[1m\x1b[38;5;9m.MMMMMMMMMMMMMMMMMMMMMMMMX.\n\x1b[1m\x1b[38;5;9m kMMMMMMMMMMMMMMMMMMMMMMMMWd.\n\x1b[1m\x1b[38;5;13m 'XMMMMMMMMMMMMMMMMMMMMMMMMMMk\n\x1b[1m\x1b[38;5;13m  'XMMMMMMMMMMMMMMMMMMMMMMMMK.\n\x1b[1m\x1b[38;5;12m    kMMMMMMMMMMMMMMMMMMMMMMd\n\x1b[1m\x1b[38;5;12m     ;KMMMMMMMWXXWMMMMMMMk.\n\x1b[1m\x1b[38;5;12m       \"cooc*\"    \"*coo'\"\x1b[0m"
+
+priv const LOGO_UBUNTU: str = "\x1b[1m\x1b[38;5;9m                             ....\n\x1b[1m\x1b[38;5;9m              .',:clooo:  .:looooo:.\n\x1b[1m\x1b[38;5;9m           .;looooooooc  .oooooooooo'\n\x1b[1m\x1b[38;5;9m        .;looooool:,'''.  :ooooooooooc\n\x1b[1m\x1b[38;5;9m       ;looool;.         'oooooooooo,\n\x1b[1m\x1b[38;5;9m      ;clool'             .cooooooc.  ,,\n\x1b[1m\x1b[38;5;9m         ...                ......  .:oo,\n\x1b[1m\x1b[38;5;9m  .;clol:,.                        .loooo'\n\x1b[1m\x1b[38;5;9m :ooooooooo,                        'ooool\n\x1b[1m\x1b[38;5;9m'ooooooooooo.                        loooo.\n\x1b[1m\x1b[38;5;9m'ooooooooool                         coooo.\n\x1b[1m\x1b[38;5;9m ,loooooooc.                        .loooo.\n\x1b[1m\x1b[38;5;9m   .,;;;'.                          ;ooooc\n\x1b[1m\x1b[38;5;9m       ...                         ,ooool.\n\x1b[1m\x1b[38;5;9m    .cooooc.              ..',,'.  .cooo.\n\x1b[1m\x1b[38;5;9m      ;ooooo:.           ;oooooooc.  :l.\n\x1b[1m\x1b[38;5;9m       .coooooc,..      coooooooooo.\n\x1b[1m\x1b[38;5;9m         .:ooooooolc:. .ooooooooooo'\n\x1b[1m\x1b[38;5;9m           .':loooooo;  ,oooooooooc\n\x1b[1m\x1b[38;5;9m               ..';::c'  .;loooo:'\x1b[0m"
+
+priv const LOGO_ARCH: str = "\x1b[1m\x1b[38;5;14m                  -`\n\x1b[1m\x1b[38;5;14m                 .o+`\n\x1b[1m\x1b[38;5;14m                `ooo/\n\x1b[1m\x1b[38;5;14m               `+oooo:\n\x1b[1m\x1b[38;5;14m              `+oooooo:\n\x1b[1m\x1b[38;5;14m              -+oooooo+:\n\x1b[1m\x1b[38;5;14m            `/:-:++oooo+:\n\x1b[1m\x1b[38;5;14m           `/++++/+++++++:\n\x1b[1m\x1b[38;5;14m          `/++++++++++++++:\n\x1b[1m\x1b[38;5;14m         `/+++oooooooooooooo/`\n\x1b[1m\x1b[38;5;14m        ./ooosssso++osssssso+`\n\x1b[1m\x1b[38;5;14m       .oossssso-````/ossssss+`\n\x1b[1m\x1b[38;5;14m      -osssssso.      :ssssssso.\n\x1b[1m\x1b[38;5;14m     :osssssss/        osssso+++.\n\x1b[1m\x1b[38;5;14m    /ossssssss/        +ssssooo/-.\n\x1b[1m\x1b[38;5;14m  `/ossssso+/:-        -:/+osssso+-\n\x1b[1m\x1b[38;5;14m `+sso+:-`                 `.-/+oso:\n\x1b[1m\x1b[38;5;14m`++:.                           `-/+/\n\x1b[1m\x1b[38;5;14m.`                                 `/`\x1b[0m"
+
+priv const LOGO_DEBIAN: str = "\x1b[1m\x1b[38;5;15m       _,met$$$$$$$$$$gg.\n\x1b[1m\x1b[38;5;15m    ,g$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$P.\n\x1b[1m\x1b[38;5;15m  ,g$$$$P\"        \"\"\"Y$$$$.\".\n\x1b[1m\x1b[38;5;15m ,$$$$P'              `$$$$$$.\n\x1b[1m\x1b[38;5;15m',$$$$P       ,ggs.     `$$$$b:\n\x1b[1m\x1b[38;5;15m`d$$$$'     ,$$P\"'   \x1b[38;5;9m.\x1b[38;5;15m    $$$$$$\n\x1b[1m\x1b[38;5;15m $$$$P      d$$'     \x1b[38;5;9m,\x1b[38;5;15m    $$$$P\n\x1b[1m\x1b[38;5;15m $$$$:      $$$$.   \x1b[38;5;9m-\x1b[38;5;15m    ,d$$$$'\n\x1b[1m\x1b[38;5;15m $$$$;      Y$$b._   _,d$$P'\n\x1b[1m\x1b[38;5;15m Y$$$$.    \x1b[38;5;9m`.\x1b[38;5;15m`\"Y$$$$$$$$P\"'\n\x1b[1m\x1b[38;5;15m `$$$$b      \x1b[38;5;9m\"-.__\n\x1b[1m\x1b[38;5;15m  `Y$$$$\n\x1b[1m\x1b[38;5;15m   `Y$$$$.\n\x1b[1m\x1b[38;5;15m     `$$$$b.\n\x1b[1m\x1b[38;5;15m       `Y$$$$b.\n\x1b[1m\x1b[38;5;15m          `\"Y$$b._\n\x1b[1m\x1b[38;5;15m              `\"\"\"\x1b[0m"
+
+priv const LOGO_FEDORA: str = "\x1b[1m\x1b[38;5;12m             .',;::::;,'.\n\x1b[1m\x1b[38;5;12m         .';:cccccccccccc:;,.\n\x1b[1m\x1b[38;5;12m      .;cccccccccccccccccccccc;.\n\x1b[1m\x1b[38;5;12m    .:cccccccccccccccccccccccccc:.\n\x1b[1m\x1b[38;5;12m  .;ccccccccccccc;\x1b[38;5;15m.:dddl:.\x1b[38;5;12m;ccccccc;.\n\x1b[1m\x1b[38;5;12m .:ccccccccccccc;\x1b[38;5;15mOWMKOOXMWd\x1b[38;5;12m;ccccccc:.\n\x1b[1m\x1b[38;5;12m.:ccccccccccccc;\x1b[38;5;15mKMMc\x1b[38;5;12m;cc;\x1b[38;5;15mxMMc\x1b[38;5;12m;ccccccc:.\n\x1b[1m\x1b[38;5;12m,cccccccccccccc;\x1b[38;5;15mMMM.\x1b[38;5;12m;cc;\x1b[38;5;15m;WW:\x1b[38;5;12m;cccccccc,\n\x1b[1m\x1b[38;5;12m:cccccccccccccc;\x1b[38;5;15mMMM.\x1b[38;5;12m;cccccccccccccccc:\n\x1b[1m\x1b[38;5;12m:ccccccc;\x1b[38;5;15moxOOOo\x1b[38;5;12m;\x1b[38;5;15mMMM000k.\x1b[38;5;12m;cccccccccccc:\n\x1b[1m\x1b[38;5;12mcccccc;\x1b[38;5;15m0MMKxdd:\x1b[38;5;12m;\x1b[38;5;15mMMMkddc.\x1b[38;5;12m;cccccccccccc;\n\x1b[1m\x1b[38;5;12mccccc;\x1b[38;5;15mXMO'\x1b[38;5;12m;cccc;\x1b[38;5;15mMMM.\x1b[38;5;12m;cccccccccccccccc'\n\x1b[1m\x1b[38;5;12mccccc;\x1b[38;5;15mMMo\x1b[38;5;12m;ccccc;\x1b[38;5;15mMMW.\x1b[38;5;12m;ccccccccccccccc;\n\x1b[1m\x1b[38;5;12mccccc;\x1b[38;5;15m0MNc.\x1b[38;5;12mccc\x1b[38;5;15m.xMMd\x1b[38;5;12m;ccccccccccccccc;\n\x1b[1m\x1b[38;5;12mcccccc;\x1b[38;5;15mdNMWXXXWM0:\x1b[38;5;12m;cccccccccccccc:,\n\x1b[1m\x1b[38;5;12mcccccccc;\x1b[38;5;15m.:odl:.\x1b[38;5;12m;cccccccccccccc:,.\n\x1b[1m\x1b[38;5;12mccccccccccccccccccccccccccccc:'.\n\x1b[1m\x1b[38;5;12m:ccccccccccccccccccccccc:;,..\n\x1b[1m\x1b[38;5;12m ':cccccccccccccccc::;,.\x1b[0m"
+
+priv const LOGO_WINDOWS: str = "\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\n\x1b[1m\x1b[38;5;12m/////////////////  \x1b[38;5;12m/////////////////\x1b[0m"
+
+/// The logo lines for an `os-release` ID, or none for a distro without one.
+pub fn art(os_id: str) -> Vec<str> {
+    let art = if os_id.contains("arch") {
+        LOGO_ARCH
+    } else if os_id.contains("macos") {
+        LOGO_MACOS
+    } else if os_id.contains("nixos") {
+        LOGO_NIXOS
+    } else if os_id.contains("debian") {
+        LOGO_DEBIAN
+    } else if os_id.contains("fedora") {
+        LOGO_FEDORA
+    } else if os_id.contains("ubuntu") {
+        LOGO_UBUNTU
+    } else if os_id.contains("windows") {
+        LOGO_WINDOWS
+    } else {
+        return []
+    }
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let len = art.len()
+    while pos < len {
+        if art.byte(pos) == 10 {
+            lines.push(art[start..pos].clone())
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if start < len {
+        lines.push(art[start..len].clone())
+    }
+    lines
+}

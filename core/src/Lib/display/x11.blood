@@ -1,0 +1,1140 @@
+/// A small X11 client: just enough to name the window manager and list RandR outputs.
+namespace drac.display.x11
+
+// Core protocol opcodes and constants.
+const OPCODE_INTERN_ATOM: u8 = 16
+const OPCODE_GET_PROPERTY: u8 = 20
+const OPCODE_QUERY_EXTENSION: u8 = 98
+const ATOM_WINDOW: u32 = 33
+const NONE: u32 = 0
+const CURRENT_TIME: u32 = 0
+
+// RandR minor opcodes.
+const RANDR_QUERY_VERSION: u8 = 0
+const RANDR_GET_OUTPUT_INFO: u8 = 9
+const RANDR_GET_CRTC_INFO: u8 = 20
+const RANDR_GET_SCREEN_RESOURCES_CURRENT: u8 = 25
+const RANDR_GET_OUTPUT_PRIMARY: u8 = 31
+
+// Xauthority address families.
+const FAMILY_INTERNET: u16 = 0
+const FAMILY_INTERNET6: u16 = 6
+const FAMILY_LOCAL: u16 = 256
+const FAMILY_WILD: u16 = 65535
+
+const AUTH_PROTOCOL: str = "MIT-MAGIC-COOKIE-1"
+const REPLY_SIZE: u64 = 32
+const TCP_PORT_BASE: u64 = 6000
+const TIMEOUT_NS: u64 = 1_000_000_000
+const READ_CHUNK: u64 = 4096
+const MAX_READ_SPARE: u64 = 65536
+const UNIX_PATH_MAX: u64 = 108
+
+priv struct Address {
+    host: str
+    path: str
+    display: u32
+    screen: u32
+}
+
+priv struct Cookie {
+    data: Vec<u8>
+}
+
+priv struct Property {
+    prop_type: u32
+    value: Vec<u8>
+}
+
+priv struct Conn {
+    sequence: u16
+    root: u32
+    input: std.bytes.Bytes
+    at: u64
+    deadline_ns: u64
+}
+
+@derive(Copy)
+priv struct Frame {
+    start: u64
+    len: u64
+}
+
+@derive(Copy)
+priv struct Mode {
+    id: u32
+    dot_clock: u32
+    htotal: u16
+    vtotal: u16
+}
+
+@derive(Copy)
+priv struct ActiveOutput {
+    id: u32
+    crtc: u32
+}
+
+// ---------------------------------------------------------------------------
+// Small safe readers and buffer helpers.
+// ---------------------------------------------------------------------------
+
+priv fn byte_at(buf: [u8], at: u64) -> u8 {
+    if at < buf.len() { buf[at] } else { 0 }
+}
+
+priv fn u16_at(buf: [u8], at: u64) -> u16 {
+    if at > buf.len() || buf.len() - at < 2 { return 0 }
+    buf[at].to_u16() | (buf[at + 1].to_u16() << 8)
+}
+
+priv fn u32_at(buf: [u8], at: u64) -> u32 {
+    if at > buf.len() || buf.len() - at < 4 { return 0 }
+    buf[at].to_u32()
+        | (buf[at + 1].to_u32() << 8)
+        | (buf[at + 2].to_u32() << 16)
+        | (buf[at + 3].to_u32() << 24)
+}
+
+priv fn conn_byte(conn: Conn, at: u64) -> u8 {
+    let buf = conn.input.view_of()
+    byte_at(buf, at)
+}
+
+priv fn conn_u16(conn: Conn, at: u64) -> u16 {
+    let buf = conn.input.view_of()
+    u16_at(buf, at)
+}
+
+priv fn conn_u32(conn: Conn, at: u64) -> u32 {
+    let buf = conn.input.view_of()
+    u32_at(buf, at)
+}
+
+priv fn consume(mut conn: Conn, count: u64) {
+    let available = conn.input.len() - conn.at
+    if count >= available {
+        conn.input.clear()
+        conn.at = 0
+    } else {
+        conn.at += count
+    }
+}
+
+priv fn find_byte_range(s: str, from: u64, to: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < to {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_eq_str(slice: [u8], s: str) -> bool {
+    if slice.len() != s.len() { return false }
+    for i in 0..slice.len() {
+        if slice[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// DISPLAY parsing.
+// ---------------------------------------------------------------------------
+
+// Mimics std::from_chars into a u32 whose destination starts at zero: the
+// characters must all be digits, and overflow leaves the destination at zero
+// because the original code checked only the returned pointer, not the error.
+priv fn parse_cpp_u32(s: str, from: u64, to: u64) -> Option<u32> {
+    if from >= to { return .None }
+    let acc: u64 = 0
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 4_294_967_295 { return .None }
+        i += 1
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_display(display: str) -> Address fails { drac.Error } {
+    let colon: u64 = try { std.text.rfind(display, ":")? } catch {
+        std.NotFound { .. } => fail drac.Error.new(.ConfigurationError, "Invalid DISPLAY '$display'")
+    }
+
+    let number_start = colon + 1
+    let dot = find_byte_range(display, number_start, display.len(), '.')
+    let display_end: u64 = if dot is .Some(d) { d } else { display.len() }
+
+    let display_opt = parse_cpp_u32(display, number_start, display_end)
+    if display_opt is .None {
+        fail drac.Error.new(.ConfigurationError, "Invalid display number in DISPLAY '$display'")
+    }
+    let display_num: u32 = display_opt ?? 0
+
+    let screen_num: u32 = 0
+    if dot is .Some(d) {
+        let screen_opt = parse_cpp_u32(display, d + 1, display.len())
+        if screen_opt is .None {
+            fail drac.Error.new(.ConfigurationError, "Invalid display number in DISPLAY '$display'")
+        }
+        screen_num = screen_opt ?? 0
+    }
+
+    let host_start: u64 = 0
+    let host_end: u64 = colon
+    let force_tcp = false
+
+    let starts_slash = host_end > host_start && display.byte(host_start) == '/'
+    if !starts_slash {
+        if find_byte_range(display, host_start, host_end, '/') is .Some(slash) {
+            let proto: view str = display[host_start..slash]
+            force_tcp = proto != "unix"
+            host_start = slash + 1
+        }
+    }
+
+    let host_empty = host_start >= host_end
+    let host_is_slash = !host_empty && display.byte(host_start) == '/'
+    let host_is_unix = !host_empty && display[host_start..host_end] == "unix"
+
+    let path: str = ""
+    let host: str = ""
+    if host_is_slash {
+        path = display[host_start..host_end].clone()
+    } else if !force_tcp && (host_empty || host_is_unix) {
+        let p = ""
+        p.push("/tmp/.X11-unix/X")
+        std.text.push_u64(mut p, display_num.to_u64())
+        path = p
+    } else {
+        host = display[host_start..host_end].clone()
+    }
+
+    Address { host, path, display: display_num, screen: screen_num }
+}
+
+// ---------------------------------------------------------------------------
+// Xauthority lookup.
+// ---------------------------------------------------------------------------
+
+priv fn auth_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XAUTHORITY") {
+        .Some(x) => if !x.is_empty() { return .Some(x) },
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            let p = home
+            p.push("/.Xauthority")
+            .Some(p)
+        },
+        .None => .None,
+    }
+}
+
+priv fn auth_u16_be(data: [u8], at: u64) -> Option<u16> {
+    if at > data.len() || data.len() - at < 2 { return .None }
+    .Some((data[at].to_u16() << 8) | data[at + 1].to_u16())
+}
+
+priv fn auth_field(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let .Some(length) = auth_u16_be(data, at) else { return .None }
+    let start = at + 2
+    let n = length.to_u64()
+    if start > data.len() || data.len() - start < n { return .None }
+    .Some((start, n))
+}
+
+priv fn find_auth_cookie(family: u16, address: [u8], display: u32) -> Option<Cookie> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = auth_path() else { return .None }
+    let contents: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let data = contents.view_of()
+    let display_text = ""
+    std.text.push_u64(mut display_text, display.to_u64())
+
+    let pos = 0
+    while pos < data.len() {
+        let .Some(entry_family) = auth_u16_be(data, pos) else { return .None }
+        pos += 2
+
+        let .Some(addr_range) = auth_field(data, pos) else { return .None }
+        pos = addr_range.0 + addr_range.1
+
+        let .Some(number_range) = auth_field(data, pos) else { return .None }
+        pos = number_range.0 + number_range.1
+
+        let .Some(name_range) = auth_field(data, pos) else { return .None }
+        pos = name_range.0 + name_range.1
+
+        let .Some(value_range) = auth_field(data, pos) else { return .None }
+        pos = value_range.0 + value_range.1
+
+        let addr = data[addr_range.0..addr_range.0 + addr_range.1]
+        let number = data[number_range.0..number_range.0 + number_range.1]
+        let name = data[name_range.0..name_range.0 + name_range.1]
+
+        let family_matches = entry_family == FAMILY_WILD || (entry_family == family && std.bytes.eq(addr, address))
+        let display_matches = number.len() == 0 || bytes_eq_str(number, display_text)
+        if family_matches && display_matches && bytes_eq_str(name, AUTH_PROTOCOL) {
+            let cookie: Vec<u8> = []
+            cookie.push_bytes(data[value_range.0..value_range.0 + value_range.1])
+            return .Some(Cookie { data: cookie })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Connection, framing and requests.
+// ---------------------------------------------------------------------------
+
+priv fn wait_for(fd_raw: i32, events: i16, deadline_ns: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let nfds = std.ffi.CNfds.from_u64(1)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail drac.Error.new(.Timeout, "Timed out waiting for the X server")
+        }
+        let remaining_ns = deadline_ns - now
+        let ms_u64 = (remaining_ns - 1) / 1_000_000 + 1
+        let timeout_ms: i32 = if ms_u64 > 2_147_483_647 { 2_147_483_647 } else { ms_u64.to_i32() }
+        let batch = std.os.poll_batch(fd_raw, events)
+        let ready: Option<i32> = try {
+            .Some(std.os.Libc.poll(mut batch, nfds, timeout_ms)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { .None } else {
+                    fail drac.Error.new(.IoError, "poll() on X11 socket failed: ${std.os.Errno.message(std.os.Errno { code })}")
+                }
+            }
+        }
+        if ready is .Some(n) && n > 0 { return }
+    }
+}
+
+priv fn send_all(fd: std.os.Fd, data: [u8], deadline_ns: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let sent: Option<u64> = try {
+            .Some(std.os.send(fd, data[at..])?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { .None } else {
+                    fail drac.Error.new(.IoError, "Failed to write to X11 socket: ${std.os.Errno.message(std.os.Errno { code })}")
+                }
+            }
+        }
+        if sent is .Some(n) {
+            if n == 0 {
+                fail drac.Error.new(.IoError, "Failed to write to X11 socket: write returned 0")
+            }
+            at += n
+        } else {
+            wait_for(fd.borrow().raw_fd(), std.os.POLLOUT, deadline_ns)?
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ReadStep { Got { n: u64 }, Blocked, Retry }
+
+priv fn ensure_bytes(mut conn: Conn, fd: std.os.Fd, needed: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    loop {
+        let available = conn.input.len() - conn.at
+        if available >= needed { return }
+        let want = needed - available
+        let spare = want
+        if spare < READ_CHUNK { spare = READ_CHUNK }
+        if spare > MAX_READ_SPARE { spare = MAX_READ_SPARE }
+        let step: ReadStep = try {
+            let n = std.bytes.Bytes.read_from_fd(mut conn.input, fd, spare)?
+            ReadStep.Got { n }
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { ReadStep.Blocked }
+                else if code == std.os.EINTR { ReadStep.Retry }
+                else { fail drac.Error.new(.IoError, "Failed to read from X11 socket: ${std.os.Errno.message(std.os.Errno { code })}") }
+            }
+        }
+        match step {
+            .Got { n } => if n == 0 { fail drac.Error.new(.IoError, "X server closed the connection") },
+            .Blocked => wait_for(fd.borrow().raw_fd(), std.os.POLLIN, conn.deadline_ns)?,
+            .Retry => (),
+        }
+    }
+}
+
+priv fn next_sequence(mut conn: Conn) -> u16 {
+    conn.sequence = conn.sequence.wrapping_add(1)
+    conn.sequence
+}
+
+priv fn read_reply(mut conn: Conn, fd: std.os.Fd, expected_seq: u16) -> Frame needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    loop {
+        ensure_bytes(mut conn, fd, REPLY_SIZE)?
+        let start = conn.at
+        let kind = conn_byte(conn, start)
+        let seq = conn_u16(conn, start + 2)
+        let extra_units = conn_u32(conn, start + 4)
+        let total = REPLY_SIZE
+        if kind == 1 || (kind & 0x7F) == 35 {
+            let extra = extra_units.to_u64() * 4
+            if extra > 67_108_864 {
+                fail drac.Error.new(.ParseError, "X11 reply too large")
+            }
+            total = REPLY_SIZE + extra
+            ensure_bytes(mut conn, fd, total)?
+        }
+        if seq != expected_seq || kind > 1 {
+            consume(mut conn, total)
+            continue
+        }
+        if kind == 0 {
+            let err_code = conn_byte(conn, start + 1)
+            consume(mut conn, total)
+            fail drac.Error.new(.ApiUnavailable, "X11 request failed with error code ${err_code}")
+        }
+        return Frame { start, len: total }
+    }
+}
+
+// Request writer helpers; the length field is filled in by req_end.
+priv fn req_begin(mut out: Vec<u8>, opcode: u8, data: u8) -> u64 {
+    let start = out.len()
+    out.push_byte(opcode)
+    out.push_byte(data)
+    out.push_u16_le(0)
+    start
+}
+
+priv fn req_u16(mut out: Vec<u8>, value: u16) {
+    out.push_u16_le(value)
+}
+
+priv fn req_u32(mut out: Vec<u8>, value: u32) {
+    out.push_u32_le(value)
+}
+
+priv fn req_str(mut out: Vec<u8>, value: str) {
+    for i in 0..value.len() {
+        out.push_byte(value.byte(i))
+    }
+    while out.len() % 4 != 0 {
+        out.push_byte(0)
+    }
+}
+
+priv fn req_end(mut out: Vec<u8>, start: u64) {
+    let units = ((out.len() - start) / 4).to_u16()
+    out[start + 2] = (units & 0xff).to_u8()
+    out[start + 3] = (units >> 8).to_u8()
+}
+
+priv fn intern_atoms(mut conn: Conn, fd: std.os.Fd, a: str, b: str, c: str) -> (u32, u32, u32) needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let out: Vec<u8> = []
+    let s1 = req_begin(mut out, OPCODE_INTERN_ATOM, 0)
+    req_u16(mut out, a.len().to_u16())
+    req_u16(mut out, 0)
+    req_str(mut out, a)
+    req_end(mut out, s1)
+    let seq1 = next_sequence(mut conn)
+
+    let s2 = req_begin(mut out, OPCODE_INTERN_ATOM, 0)
+    req_u16(mut out, b.len().to_u16())
+    req_u16(mut out, 0)
+    req_str(mut out, b)
+    req_end(mut out, s2)
+    let seq2 = next_sequence(mut conn)
+
+    let s3 = req_begin(mut out, OPCODE_INTERN_ATOM, 0)
+    req_u16(mut out, c.len().to_u16())
+    req_u16(mut out, 0)
+    req_str(mut out, c)
+    req_end(mut out, s3)
+    let seq3 = next_sequence(mut conn)
+
+    send_all(fd, out.view_of(), conn.deadline_ns)?
+
+    let f1 = read_reply(mut conn, fd, seq1)?
+    if f1.len < 12 { fail drac.Error.new(.ParseError, "Malformed X11 reply") }
+    let atom1 = conn_u32(conn, f1.start + 8)
+    consume(mut conn, f1.len)
+
+    let f2 = read_reply(mut conn, fd, seq2)?
+    if f2.len < 12 { fail drac.Error.new(.ParseError, "Malformed X11 reply") }
+    let atom2 = conn_u32(conn, f2.start + 8)
+    consume(mut conn, f2.len)
+
+    let f3 = read_reply(mut conn, fd, seq3)?
+    if f3.len < 12 { fail drac.Error.new(.ParseError, "Malformed X11 reply") }
+    let atom3 = conn_u32(conn, f3.start + 8)
+    consume(mut conn, f3.len)
+
+    (atom1, atom2, atom3)
+}
+
+priv fn get_property(mut conn: Conn, fd: std.os.Fd, window: u32, property: u32, prop_type: u32, max_length: u32) -> Property needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let out: Vec<u8> = []
+    let start = req_begin(mut out, OPCODE_GET_PROPERTY, 0)
+    req_u32(mut out, window)
+    req_u32(mut out, property)
+    req_u32(mut out, prop_type)
+    req_u32(mut out, 0)
+    req_u32(mut out, max_length)
+    req_end(mut out, start)
+    let seq = next_sequence(mut conn)
+
+    send_all(fd, out.view_of(), conn.deadline_ns)?
+    let frame = read_reply(mut conn, fd, seq)?
+
+    let format = conn_byte(conn, frame.start + 1)
+    let value_type = conn_u32(conn, frame.start + 8)
+    let units = conn_u32(conn, frame.start + 16)
+    let value_len = units.to_u64() * (format / 8).to_u64()
+    if frame.len < REPLY_SIZE || REPLY_SIZE + value_len > frame.len {
+        fail drac.Error.new(.ParseError, "Malformed X11 GetProperty reply")
+    }
+    let value: Vec<u8> = []
+    let buf = conn.input.view_of()
+    value.push_bytes(buf[frame.start + REPLY_SIZE..frame.start + REPLY_SIZE + value_len])
+    consume(mut conn, frame.len)
+    Property { prop_type: value_type, value }
+}
+
+// ---------------------------------------------------------------------------
+// Setup and connection opening.
+// ---------------------------------------------------------------------------
+
+priv fn pad_message(mut msg: Vec<u8>) {
+    while msg.len() % 4 != 0 {
+        msg.push_byte(0)
+    }
+}
+
+priv fn setup(mut conn: Conn, fd: std.os.Fd, cookie: Option<Cookie>, screen: u32) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let msg: Vec<u8> = []
+    for _ in 0..12 { msg.push_byte(0) }
+    msg[0] = 'l'
+    msg[2] = 11
+    msg[3] = 0
+    msg[4] = 0
+    msg[5] = 0
+
+    let name_len: u64 = 0
+    let data_len: u64 = 0
+    if cookie is .Some(c) {
+        name_len = AUTH_PROTOCOL.len()
+        data_len = c.data.len()
+    }
+    let nl = name_len.to_u16()
+    msg[6] = (nl & 0xff).to_u8()
+    msg[7] = (nl >> 8).to_u8()
+    let dl = data_len.to_u16()
+    msg[8] = (dl & 0xff).to_u8()
+    msg[9] = (dl >> 8).to_u8()
+
+    if cookie is .Some(c) {
+        for i in 0..AUTH_PROTOCOL.len() {
+            msg.push_byte(AUTH_PROTOCOL.byte(i))
+        }
+        pad_message(mut msg)
+        msg.push_bytes(c.data.view_of())
+        pad_message(mut msg)
+    }
+
+    send_all(fd, msg.view_of(), conn.deadline_ns)?
+
+    ensure_bytes(mut conn, fd, 8)?
+    let status = conn_byte(conn, conn.at)
+    let reason_len = conn_byte(conn, conn.at + 1)
+    let body_len = conn_u16(conn, conn.at + 6).to_u64() * 4
+    consume(mut conn, 8)
+    ensure_bytes(mut conn, fd, body_len)?
+    let body_start = conn.at
+
+    if status != 1 {
+        let reason: str = "further authentication required"
+        if status == 0 {
+            let rlen = reason_len.to_u64()
+            let n = if rlen < body_len { rlen } else { body_len }
+            let buf = conn.input.view_of()
+            let end = n
+            while end > 0 {
+                let b = buf[body_start + end - 1]
+                if b == ' ' || b == '\n' { end -= 1 } else { break }
+            }
+            reason = std.text.from_utf8_lossy(buf[body_start..body_start + end])
+        }
+        fail drac.Error.new(.PermissionDenied, "X server refused the connection: $reason")
+    }
+
+    if body_len < 32 {
+        fail drac.Error.new(.ParseError, "X11 setup reply too short")
+    }
+
+    let vendor_len = conn_u16(conn, body_start + 16)
+    let screen_count = conn_byte(conn, body_start + 20)
+    let format_count = conn_byte(conn, body_start + 21)
+    let vendor_padded = ((vendor_len.to_u64() + 3) / 4) * 4
+    let pos: u64 = 32 + vendor_padded + format_count.to_u64() * 8
+
+    let index: u64 = 0
+    while index < screen_count.to_u64() {
+        if body_len < pos + 40 { break }
+        if index == screen.to_u64() {
+            conn.root = conn_u32(conn, body_start + pos)
+            consume(mut conn, body_len)
+            return
+        }
+        let depth_count = conn_byte(conn, body_start + pos + 39)
+        pos += 40
+        let depth: u64 = 0
+        while depth < depth_count.to_u64() && body_len >= pos + 8 {
+            let d = conn_u16(conn, body_start + pos + 2).to_u64()
+            pos += 8 + d * 24
+            depth += 1
+        }
+        index += 1
+    }
+
+    fail drac.Error.new(.NotFound, "X server has no screen $screen")
+}
+
+priv fn sun_byte(path: str, abstract: bool, i: u64) -> u8 {
+    if abstract && i == 0 { return 0 }
+    let off: u64 = if abstract { i - 1 } else { i }
+    if off < path.len() { path.byte(off) } else { 0 }
+}
+
+priv fn unix_addr(path: str, abstract: bool) -> std.os.SockAddrIn {
+    let a = std.os.SockAddrIn { len: 1, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let total: u64 = path.len() + (if abstract { 1 } else { 0 })
+    let b0: u8 = if total > 0 { sun_byte(path, abstract, 0) } else { 0 }
+    let b1: u8 = if total > 1 { sun_byte(path, abstract, 1) } else { 0 }
+    let b2: u8 = if total > 2 { sun_byte(path, abstract, 2) } else { 0 }
+    let b3: u8 = if total > 3 { sun_byte(path, abstract, 3) } else { 0 }
+    let b4: u8 = if total > 4 { sun_byte(path, abstract, 4) } else { 0 }
+    let b5: u8 = if total > 5 { sun_byte(path, abstract, 5) } else { 0 }
+    a.port = b0.to_u16() | (b1.to_u16() << 8)
+    a.addr = b2.to_u32() | (b3.to_u32() << 8) | (b4.to_u32() << 16) | (b5.to_u32() << 24)
+    for i in 0..120 {
+        let off: u64 = i + 6
+        a.zero[i] = if off < total { sun_byte(path, abstract, off) } else { 0 }
+    }
+    a
+}
+
+priv fn connect_unix(address: Address, deadline_ns: u64) -> std.os.Fd needs { std.os.Libc } fails { drac.Error } {
+    let last_error: str = "no socket"
+    let attempt: u64 = 0
+    while attempt < 2 {
+        let abstract = attempt == 0
+        let candidate_len = address.path.len() + (if abstract { 1 } else { 0 })
+        if candidate_len >= UNIX_PATH_MAX {
+            fail drac.Error.new(.InvalidArgument, "X11 socket path is too long: ${address.path}")
+        }
+        let raw = try {
+            std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK, 0)?
+        } catch {
+            std.os.Errno { code } => fail drac.Error.new(.IoError, "Failed to create socket: ${std.os.Errno.message(std.os.Errno { code })}")
+        }
+        let addr = unix_addr(address.path, abstract)
+        let connect_len: u32 = 3 + address.path.len().to_u32()
+        let connected: Option<i32> = try {
+            .Some(std.os.Libc.connect(raw, addr, connect_len)?)
+        } catch {
+            std.os.Errno { code } => {
+                last_error = std.os.Errno.message(std.os.Errno { code })
+                .None
+            }
+        }
+        if connected is .Some(_) {
+            return std.os.from_raw(raw)
+        }
+        std.os.close_quiet(std.os.from_raw(raw))
+        attempt += 1
+    }
+    fail drac.Error.new(.ApiUnavailable, "Failed to connect to X server at '${address.path}': $last_error")
+}
+
+priv fn is_host_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn bytes_eq_str_ignore_case(slice: [u8], s: str) -> bool {
+    if slice.len() != s.len() { return false }
+    for i in 0..slice.len() {
+        if ascii_lower(slice[i]) != ascii_lower(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn str_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+// Resolve a TCP host without the Dns service: numeric literals, localhost,
+// and /etc/hosts entries; anything else reports the getaddrinfo failure text.
+priv fn resolve_host(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Fs } {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    let first: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if first is .Some(a) {
+        addrs.push(a)
+        return .Some(addrs)
+    }
+    if str_eq_ignore_case(host, "localhost") {
+        let v6 = try { std.sys.SocketAddr.parse_ip("::1", port)? } catch { std.Malformed { .. } => return .None }
+        let v4 = try { std.sys.SocketAddr.parse_ip("127.0.0.1", port)? } catch { std.Malformed { .. } => return .None }
+        addrs.push(v6)
+        addrs.push(v4)
+        return .Some(addrs)
+    }
+    let contents: Vec<u8> = try { std.sys.Fs.read("/etc/hosts")? } catch { std.sys.IoError { .. } => return .None }
+    let data = contents.view_of()
+    let matched: Vec<std.sys.SocketAddr> = []
+    let i: u64 = 0
+    let total = data.len()
+    while i < total {
+        let line_start = i
+        while i < total && data[i] != '\n' { i += 1 }
+        let line_end = i
+        if i < total { i += 1 }
+        let hash = line_start
+        while hash < line_end {
+            if data[hash] == '#' {
+                line_end = hash
+                break
+            }
+            hash += 1
+        }
+        let p = line_start
+        while p < line_end && is_host_space(data[p]) { p += 1 }
+        if p >= line_end { continue }
+        let ip_start = p
+        while p < line_end && !is_host_space(data[p]) { p += 1 }
+        let ip_end = p
+        let host_found = false
+        while p < line_end {
+            while p < line_end && is_host_space(data[p]) { p += 1 }
+            if p >= line_end { break }
+            let token_start = p
+            while p < line_end && !is_host_space(data[p]) { p += 1 }
+            if bytes_eq_str_ignore_case(data[token_start..p], host) { host_found = true }
+        }
+        if !host_found { continue }
+        let ip = std.text.from_utf8_lossy(data[ip_start..ip_end])
+        let ok: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(ip, port)?) } catch { std.Malformed { .. } => .None }
+        if ok is .Some(a) { matched.push(a) }
+    }
+    if matched.is_empty() {
+        .None
+    } else {
+        .Some(matched)
+    }
+}
+
+priv fn connect_tcp(address: Address, deadline_ns: u64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let port_u32 = address.display.wrapping_add(TCP_PORT_BASE.to_u32())
+    if port_u32 > 2_147_483_647 {
+        fail drac.Error.new(.NetworkError, "Failed to resolve X server host '${address.host}': Servname not supported for ai_socktype")
+    }
+    let port = (port_u32 & 0xffff).to_u16()
+    let .Some(addrs) = resolve_host(address.host, port) else {
+        fail drac.Error.new(.NetworkError, "Failed to resolve X server host '${address.host}': Name or service not known")
+    }
+    let last_error: str = "no addresses"
+    for target in addrs {
+        let family: i32 = match target.family() {
+            .V4 => std.os.AF_INET,
+            .V6 => std.os.AF_INET6,
+        }
+        let raw: i32 = try {
+            std.os.Libc.socket(family, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK, 0)?
+        } catch {
+            std.os.Errno { .. } => continue
+        }
+        let (sa, sa_len) = std.os.sockaddr_encode(target)
+        let connected: Option<i32> = try {
+            .Some(std.os.Libc.connect(raw, sa, sa_len)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINPROGRESS || code == std.os.EAGAIN {
+                    let waited: bool = try {
+                        wait_for(raw, std.os.POLLOUT, deadline_ns)?
+                        true
+                    } catch {
+                        err => { last_error = err.message; false }
+                    }
+                    if !waited {
+                        std.os.close_quiet(std.os.from_raw(raw))
+                        continue
+                    }
+                    let value = std.os.SockValue { bytes: [0; 128] }
+                    let slen = std.os.SockLen { len: 4 }
+                    let opt_ok: Option<i32> = try {
+                        .Some(std.os.Libc.getsockopt(raw, std.os.SOL_SOCKET, std.os.SO_ERROR, mut value, mut slen)?)
+                    } catch {
+                        std.os.Errno { code: ec } => {
+                            last_error = std.os.Errno.message(std.os.Errno { code: ec })
+                            .None
+                        }
+                    }
+                    if opt_ok is .None {
+                        std.os.close_quiet(std.os.from_raw(raw))
+                        continue
+                    }
+                    let so_error = value.load_u32_le(0)
+                    if so_error != 0 {
+                        last_error = std.os.Errno.message(std.os.Errno { code: so_error.to_i32() })
+                        std.os.close_quiet(std.os.from_raw(raw))
+                        continue
+                    }
+                    .Some(0)
+                } else {
+                    last_error = std.os.Errno.message(std.os.Errno { code })
+                    .None
+                }
+            }
+        }
+        if connected is .Some(_) {
+            return std.os.from_raw(raw)
+        }
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+    fail drac.Error.new(.ApiUnavailable, "Failed to connect to X server at '${address.host}:${address.display}': $last_error")
+}
+
+priv fn connect_socket(address: Address, deadline_ns: u64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    if address.host.is_empty() {
+        connect_unix(address, deadline_ns)?
+    } else {
+        connect_tcp(address, deadline_ns)?
+    }
+}
+
+priv fn auth_address(fd: std.os.Fd, address: Address) -> (u16, Vec<u8>) needs { std.sys.Env, std.os.Libc } {
+    let hostname: str = try { std.sys.Env.hostname()? } catch {
+        std.sys.IoError { .. } => {
+            let fallback = ""
+            fallback
+        }
+    }
+    let local_bytes = std.bytes.of_str(hostname)
+
+    if address.host.is_empty() {
+        return (FAMILY_LOCAL, local_bytes)
+    }
+
+    let peer = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let plen = std.os.SockLen { len: 128 }
+    let ok = try { std.os.Libc.getpeername(fd.borrow().raw_fd(), mut peer, mut plen)? } catch { std.os.Errno { .. } => -1 }
+    if ok != 0 {
+        return (FAMILY_LOCAL, local_bytes)
+    }
+
+    let fam = peer.len.to_u16() | (peer.family.to_u16() << 8)
+    if fam == std.os.AF_INET.to_u16() {
+        let v = peer.addr
+        let b0 = (v & 0xff).to_u8()
+        let b1 = ((v >> 8) & 0xff).to_u8()
+        let b2 = ((v >> 16) & 0xff).to_u8()
+        let b3 = ((v >> 24) & 0xff).to_u8()
+        if b0 == 127 {
+            return (FAMILY_LOCAL, local_bytes)
+        }
+        let out: Vec<u8> = []
+        out.push_byte(b0)
+        out.push_byte(b1)
+        out.push_byte(b2)
+        out.push_byte(b3)
+        return (FAMILY_INTERNET, out)
+    }
+
+    if fam == std.os.AF_INET6.to_u16() {
+        let b = peer.zero
+        let is_loopback = true
+        for i in 0..15 {
+            if b[i] != 0 { is_loopback = false }
+        }
+        if b[15] != 1 { is_loopback = false }
+        if is_loopback {
+            return (FAMILY_LOCAL, local_bytes)
+        }
+        let is_mapped = true
+        for i in 0..10 {
+            if b[i] != 0 { is_mapped = false }
+        }
+        if b[10] != 0xff || b[11] != 0xff { is_mapped = false }
+        if is_mapped {
+            if b[12] == 127 {
+                return (FAMILY_LOCAL, local_bytes)
+            }
+            let out: Vec<u8> = []
+            out.push_byte(b[12])
+            out.push_byte(b[13])
+            out.push_byte(b[14])
+            out.push_byte(b[15])
+            return (FAMILY_INTERNET, out)
+        }
+        let out: Vec<u8> = []
+        for i in 0..16 {
+            out.push_byte(b[i])
+        }
+        return (FAMILY_INTERNET6, out)
+    }
+
+    (FAMILY_LOCAL, local_bytes)
+}
+
+priv fn open(mut conn: Conn) -> std.os.Fd needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let display = std.sys.Env.var("DISPLAY") ?? ""
+    if display.is_empty() {
+        fail drac.Error.new(.ConfigurationError, "DISPLAY is not set")
+    }
+    let address = parse_display(display)?
+    let now = std.sys.Clock.now()
+    conn.deadline_ns = if now > std.u64.MAX - TIMEOUT_NS { std.u64.MAX } else { now + TIMEOUT_NS }
+
+    let fd = connect_socket(address, conn.deadline_ns)?
+    errdefer std.os.close_quiet(move fd)
+
+    let (family, auth_addr) = auth_address(fd, address)
+    let cookie = find_auth_cookie(family, auth_addr.view_of(), address.display)
+    setup(mut conn, fd, cookie, address.screen)?
+    return fd
+}
+
+// ---------------------------------------------------------------------------
+// RandR outputs.
+// ---------------------------------------------------------------------------
+
+priv fn refresh_rate_of(modes: [Mode], mode_id: u32) -> f64 {
+    for m in modes {
+        if m.id == mode_id {
+            let dot = m.dot_clock.to_f64()
+            let h = m.htotal.to_f64()
+            let v = m.vtotal.to_f64()
+            if m.htotal > 0 && m.vtotal > 0 {
+                return dot / (h * v)
+            }
+            return 0.0
+        }
+    }
+    0.0
+}
+
+priv fn displays(mut conn: Conn, fd: std.os.Fd, primary_only: bool) -> Vec<drac.DisplayInfo> needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let randr_name = "RANDR"
+    let out: Vec<u8> = []
+    let start = req_begin(mut out, OPCODE_QUERY_EXTENSION, 0)
+    req_u16(mut out, randr_name.len().to_u16())
+    req_u16(mut out, 0)
+    req_str(mut out, randr_name)
+    req_end(mut out, start)
+    let seq = next_sequence(mut conn)
+    send_all(fd, out.view_of(), conn.deadline_ns)?
+    let frame = read_reply(mut conn, fd, seq)?
+    if frame.len < 10 {
+        fail drac.Error.new(.ParseError, "Malformed X11 reply")
+    }
+    let present = conn_byte(conn, frame.start + 8)
+    let randr = conn_byte(conn, frame.start + 9)
+    consume(mut conn, frame.len)
+    if present == 0 {
+        fail drac.Error.new(.NotSupported, "X server does not support RANDR extension")
+    }
+
+    // QueryVersion, GetOutputPrimary and GetScreenResourcesCurrent are
+    // independent: send them together and read the replies in order.
+    let out2: Vec<u8> = []
+    let s_qv = req_begin(mut out2, randr, RANDR_QUERY_VERSION)
+    req_u32(mut out2, 1)
+    req_u32(mut out2, 5)
+    req_end(mut out2, s_qv)
+    let seq_qv = next_sequence(mut conn)
+
+    let s_prim = req_begin(mut out2, randr, RANDR_GET_OUTPUT_PRIMARY)
+    req_u32(mut out2, conn.root)
+    req_end(mut out2, s_prim)
+    let seq_prim = next_sequence(mut conn)
+
+    let s_res = req_begin(mut out2, randr, RANDR_GET_SCREEN_RESOURCES_CURRENT)
+    req_u32(mut out2, conn.root)
+    req_end(mut out2, s_res)
+    let seq_res = next_sequence(mut conn)
+
+    send_all(fd, out2.view_of(), conn.deadline_ns)?
+
+    let f_qv = read_reply(mut conn, fd, seq_qv)?
+    consume(mut conn, f_qv.len)
+
+    let f_prim = read_reply(mut conn, fd, seq_prim)?
+    if f_prim.len < 12 {
+        fail drac.Error.new(.ParseError, "Malformed X11 reply")
+    }
+    let primary_output = conn_u32(conn, f_prim.start + 8)
+    consume(mut conn, f_prim.len)
+
+    if primary_only && primary_output == NONE {
+        fail drac.Error.new(.NotFound, "No primary output found")
+    }
+
+    let f_res = read_reply(mut conn, fd, seq_res)?
+    if f_res.len < 22 {
+        fail drac.Error.new(.ParseError, "Malformed RandR screen resources reply")
+    }
+    let crtc_count = conn_u16(conn, f_res.start + 16).to_u64()
+    let output_count = conn_u16(conn, f_res.start + 18).to_u64()
+    let mode_count = conn_u16(conn, f_res.start + 20).to_u64()
+    let outputs_at = REPLY_SIZE + crtc_count * 4
+    let modes_at = outputs_at + output_count * 4
+    if f_res.len < modes_at + mode_count * 32 {
+        fail drac.Error.new(.ParseError, "Malformed RandR screen resources reply")
+    }
+
+    let outputs: Vec<u32> = []
+    for i in 0..output_count {
+        outputs.push(conn_u32(conn, f_res.start + outputs_at + i * 4))
+    }
+    let modes: Vec<Mode> = []
+    for i in 0..mode_count {
+        let at = f_res.start + modes_at + i * 32
+        modes.push(Mode {
+            id: conn_u32(conn, at),
+            dot_clock: conn_u32(conn, at + 8),
+            htotal: conn_u16(conn, at + 16),
+            vtotal: conn_u16(conn, at + 24),
+        })
+    }
+    consume(mut conn, f_res.len)
+
+    let targets: Vec<u32> = []
+    for output in outputs {
+        if primary_only && output != primary_output { continue }
+        targets.push(output)
+    }
+
+    let out3: Vec<u8> = []
+    let out_seqs: Vec<u16> = []
+    for output in targets {
+        let s = req_begin(mut out3, randr, RANDR_GET_OUTPUT_INFO)
+        req_u32(mut out3, output)
+        req_u32(mut out3, CURRENT_TIME)
+        req_end(mut out3, s)
+        out_seqs.push(next_sequence(mut conn))
+    }
+    if out3.len() > 0 {
+        send_all(fd, out3.view_of(), conn.deadline_ns)?
+    }
+
+    let active: Vec<ActiveOutput> = []
+    for i in 0..out_seqs.len() {
+        let f = read_reply(mut conn, fd, out_seqs[i])?
+        if f.len < 16 {
+            fail drac.Error.new(.ParseError, "Malformed X11 reply")
+        }
+        let crtc = conn_u32(conn, f.start + 12)
+        consume(mut conn, f.len)
+        if crtc != NONE {
+            active.push(ActiveOutput { id: targets[i], crtc })
+        }
+    }
+
+    let out4: Vec<u8> = []
+    let crtc_seqs: Vec<u16> = []
+    for item in active {
+        let s = req_begin(mut out4, randr, RANDR_GET_CRTC_INFO)
+        req_u32(mut out4, item.crtc)
+        req_u32(mut out4, CURRENT_TIME)
+        req_end(mut out4, s)
+        crtc_seqs.push(next_sequence(mut conn))
+    }
+    if out4.len() > 0 {
+        send_all(fd, out4.view_of(), conn.deadline_ns)?
+    }
+
+    let result: Vec<drac.DisplayInfo> = []
+    for i in 0..crtc_seqs.len() {
+        let f = read_reply(mut conn, fd, crtc_seqs[i])?
+        if f.len < 24 {
+            fail drac.Error.new(.ParseError, "Malformed X11 reply")
+        }
+        let width = conn_u16(conn, f.start + 16)
+        let height = conn_u16(conn, f.start + 18)
+        let mode = conn_u32(conn, f.start + 20)
+        consume(mut conn, f.len)
+        let refresh = if mode != NONE { refresh_rate_of(modes.view_of(), mode) } else { 0.0 }
+        let is_primary = active[i].id == primary_output
+        result.push(drac.DisplayInfo {
+            id: active[i].id.to_u64(),
+            width: width.to_u64(),
+            height: height.to_u64(),
+            refresh_hz: refresh,
+            is_primary,
+        })
+    }
+
+    if primary_only && result.is_empty() {
+        fail drac.Error.new(.NotFound, "Failed to get output info for primary display")
+    }
+    if !result.is_empty() {
+        let any_primary = false
+        for item in result {
+            if item.is_primary { any_primary = true }
+        }
+        if !any_primary {
+            result[0].is_primary = true
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------------
+
+/// Gets the window manager's name from _NET_WM_NAME on the window advertised
+/// by _NET_SUPPORTING_WM_CHECK (EWMH).
+pub fn window_manager() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let conn = Conn { sequence: 0, root: 0, input: std.bytes.Bytes.new(), at: 0, deadline_ns: 0 }
+    let fd = open(mut conn)?
+    defer std.os.close_quiet(move fd)
+
+    let (wm_check, wm_name, utf8_string) = intern_atoms(mut conn, fd, "_NET_SUPPORTING_WM_CHECK", "_NET_WM_NAME", "UTF8_STRING")?
+
+    let wm_window = get_property(mut conn, fd, conn.root, wm_check, ATOM_WINDOW, 1)?
+    if wm_window.prop_type != ATOM_WINDOW || wm_window.value.len() != 4 {
+        fail drac.Error.new(.NotFound, "Failed to get _NET_SUPPORTING_WM_CHECK property")
+    }
+    let window_id = u32_at(wm_window.value.view_of(), 0)
+
+    let name = get_property(mut conn, fd, window_id, wm_name, utf8_string, 1024)?
+    if name.prop_type != utf8_string || name.value.is_empty() {
+        fail drac.Error.new(.NotFound, "Failed to get _NET_WM_NAME property")
+    }
+    std.text.from_utf8_lossy(name.value.view_of())
+}
+
+/// Lists active RandR outputs. Exactly one is marked primary: the server's
+/// primary output, or else the first one. When `primary_only` is set, only
+/// the server's primary output is returned.
+pub fn outputs(primary_only: bool) -> Vec<drac.DisplayInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let conn = Conn { sequence: 0, root: 0, input: std.bytes.Bytes.new(), at: 0, deadline_ns: 0 }
+    let fd = open(mut conn)?
+    defer std.os.close_quiet(move fd)
+    displays(mut conn, fd, primary_only)?
+}

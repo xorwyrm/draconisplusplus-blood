@@ -1,0 +1,168 @@
+/// Mounted filesystems and their usage.
+namespace drac.probe.disk
+
+priv fn statvfs_failure(path: str, e: std.os.Errno) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("statvfs('")
+    out.push_str(path)
+    out.push_str("') failed: ")
+    out.push_str(std.os.Errno.message(e))
+    out.push_str(" (errno ")
+    out.push_i64(e.code.to_i64())
+    out.push_byte(')')
+    out.into_str_lossy()
+}
+
+priv fn statvfs_or_fail(path: str) -> drac.libc.StatVfs needs { drac.libc.Sys } fails { drac.Error } {
+    drac.libc.statvfs(path) catch {
+        e => fail drac.Error.new(.IoError, statvfs_failure(path, e)),
+    }
+}
+
+priv fn own_range(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+priv fn next_field(s: str, from: u64, end: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < end {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' { i += 1 } else { break }
+    }
+    if i >= end { return .None }
+    let start = i
+    while i < end {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' { break }
+        i += 1
+    }
+    .Some((start, i))
+}
+
+/// Decode the `\040`-style octal escapes `getmntent_r` expands in every field.
+priv fn unescape_field(s: str, from: u64, to: u64) -> str {
+    let i = from
+    let has = false
+    while i < to {
+        if s.byte(i) == '\\' { has = true; break }
+        i += 1
+    }
+    if !has { return own_range(s, from, to) }
+    let out = std.bytes.Bytes.new()
+    let j = from
+    while j < to {
+        let c = s.byte(j)
+        if c == '\\' && j + 3 < to {
+            let d1 = s.byte(j + 1)
+            let d2 = s.byte(j + 2)
+            let d3 = s.byte(j + 3)
+            if d1 >= '0' && d1 <= '7' && d2 >= '0' && d2 <= '7' && d3 >= '0' && d3 <= '7' {
+                let v: u32 = (d1 - '0').to_u32() * 64 + (d2 - '0').to_u32() * 8 + (d3 - '0').to_u32()
+                out.push_byte((v % 256).to_u8())
+                j += 4
+                continue
+            }
+        }
+        out.push_byte(c)
+        j += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_mount_fields(s: str, start: u64, end: u64) -> Option<((u64, u64), (u64, u64), (u64, u64))> {
+    let f0 = next_field(s, start, end)?
+    let f1 = next_field(s, f0.1, end)?
+    let f2 = next_field(s, f1.1, end)?
+    .Some((f0, f1, f2))
+}
+
+pub fn usage() -> drac.Usage needs { drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.disk_usage()? }
+    let st = statvfs_or_fail("/")?
+    let block_size = st.frsize
+    let total = std.u64.wrapping_mul(st.blocks, block_size)
+    let free = std.u64.wrapping_mul(st.bfree, block_size)
+    drac.Usage { used: std.u64.wrapping_sub(total, free), total: total }
+}
+
+pub fn all() -> Vec<drac.DiskInfo> needs { std.sys.Fs, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.disks()? }
+    let text = std.sys.Fs.read_text("/proc/mounts") catch {
+        std.sys.IoError { .. } => fail drac.Error.new(.IoError, "setmntent(\"/proc/mounts\") failed: could not open mount table"),
+        std.Malformed { .. } => fail drac.Error.new(.IoError, "setmntent(\"/proc/mounts\") failed: could not open mount table"),
+    }
+    let disks = Vec.new<drac.DiskInfo>()
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let lend = std.text.find_byte_in(text, pos, n, '\n')
+        if parse_mount_fields(text, pos, lend) is .Some(parts) {
+            let (f0, f1, f2) = parts
+            let first = text.byte(f0.0)
+            if first == '/' || first == '\\' {
+                let fsname = unescape_field(text, f0.0, f0.1)
+                if std.text.starts_with(fsname, "/") {
+                    let dir = unescape_field(text, f1.0, f1.1)
+                    let fstype = unescape_field(text, f2.0, f2.1)
+                    let st = drac.libc.statvfs(dir) catch { std.os.Errno { .. } => continue }
+                    let block_size = st.frsize
+                    let total = std.u64.wrapping_mul(st.blocks, block_size)
+                    let free = std.u64.wrapping_mul(st.bfree, block_size)
+                    if total != 0 {
+                        let is_system = dir == "/"
+                        disks.push(drac.DiskInfo {
+                            name: fsname,
+                            mount_point: dir,
+                            filesystem: fstype,
+                            drive_type: "Local",
+                            total: total,
+                            used: std.u64.wrapping_sub(total, free),
+                            is_system: is_system,
+                        })
+                    }
+                }
+            }
+        }
+        if lend >= n { break }
+        pos = lend + 1
+    }
+    disks
+}
+
+pub fn system() -> drac.DiskInfo needs { drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.system_disk()? }
+    let st = statvfs_or_fail("/")?
+    let block_size = st.frsize
+    let total = std.u64.wrapping_mul(st.blocks, block_size)
+    let free = std.u64.wrapping_mul(st.bfree, block_size)
+    drac.DiskInfo {
+        name: "/",
+        mount_point: "/",
+        filesystem: "",
+        drive_type: "Unknown",
+        total: total,
+        used: std.u64.wrapping_sub(total, free),
+        is_system: true,
+    }
+}
+
+pub fn by_path(path: str) -> drac.DiskInfo needs { drac.libc.Sys } fails { drac.Error } {
+    if path.len() == 0 {
+        fail drac.Error.new(.InvalidArgument, "Path cannot be empty")
+    }
+    if std.os.target() is .MacOs | .Windows { return drac.native.disk_by_path(path)? }
+    let st = statvfs_or_fail(path)?
+    let block_size = st.frsize
+    let total = std.u64.wrapping_mul(st.blocks, block_size)
+    let free = std.u64.wrapping_mul(st.bfree, block_size)
+    drac.DiskInfo {
+        name: path.clone(),
+        mount_point: path.clone(),
+        filesystem: "",
+        drive_type: "Unknown",
+        total: total,
+        used: std.u64.wrapping_sub(total, free),
+        is_system: path == "/",
+    }
+}

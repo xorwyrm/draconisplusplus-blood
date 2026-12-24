@@ -1,0 +1,34 @@
+/// The opaque `DracCacheManager` handle: a shared `drac.cache.Cache` used by plugin calls.
+namespace draconis_c
+
+pub struct CacheState {
+    pub cache: drac.cache.Cache
+}
+
+@export("DracCreateCacheManager")
+pub fn drac_create_cache_manager() -> std.ffi.MutPtr<()> {
+    provide { Shim, std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null, std.Unsafe } {
+        let cache = drac.cache.Cache.open(false)
+        let state = CacheState { cache }
+        match std.hot.try_box_new_shared<CacheState>(move state) {
+            .Ok(handle) => Shim.ptr_new(handle),
+            .Err(_) => std.ffi.MutPtr.null<()>(),
+        }
+    }
+}
+
+@export("DracDestroyCacheManager")
+pub fn drac_destroy_cache_manager(mgr: std.Option<std.ffi.MutPtr<()>>) {
+    provide { Shim } {
+        let .Some(p) = mgr else {
+            return
+        }
+        let handle = Shim.ptr_value(p)
+        if handle == 0 {
+            return
+        }
+        Shim.lock()
+        defer Shim.unlock()
+        let _ = std.hot.try_box_into_inner<CacheState>(handle)
+    }
+}

@@ -1,0 +1,403 @@
+/// The graphics card's name, from sysfs and the pci.ids database.
+namespace drac.probe.gpu
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// First line of a sysfs attribute below `dir`, with trailing ` \t\n\r` removed; `None` when unreadable.
+priv fn read_sys_at(dir: std.os.BorrowedDirFd, rel: [u8]) -> Option<str> needs { std.os.Libc } {
+    let fd = std.os.BorrowedDirFd.open_at_bytes(dir, rel, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch {
+        std.os.Errno { .. } => return .None,
+    }
+    defer std.os.close_quiet(move fd)
+    let buf: [u8; 256] = [0; 256]
+    let got = std.os.BorrowedFd.read(std.os.Fd.borrow(fd), mut buf) catch { std.os.Errno { .. } => return .None }
+    if got == 0 { return .None }
+    let end = 0
+    while end < got && buf[end] != '\n' { end += 1 }
+    while end > 0 && is_space(buf[end - 1]) { end -= 1 }
+    let out = std.text.from_utf8_slice(buf[0..end]) catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+priv fn starts_at(data: [u8], at: u64, pat: [u8]) -> bool {
+    if at > data.len() || pat.len() > data.len() - at { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if data[at + i] != pat[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn starts_at_bounded(data: [u8], at: u64, end: u64, pat: [u8]) -> bool {
+    if at > end || end > data.len() || pat.len() > end - at { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if data[at + i] != pat[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_double_space(data: [u8], from: u64, to: u64) -> Option<u64> {
+    if to <= from + 1 { return .None }
+    let i = from
+    while i + 1 < to {
+        if data[i] == ' ' && data[i + 1] == ' ' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn own_range(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+priv fn bytes_to_str(s: [u8]) -> str {
+    std.text.from_utf8_slice(s) catch {
+        std.Malformed { .. } => {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(s)
+            b.into_str_lossy()
+        },
+    }
+}
+
+/// The original line-by-line scan, used for degenerate (empty) IDs.
+priv fn pci_scan_linear(data: [u8], vendor: str, device: str) -> Option<(str, str)> {
+    let vbytes = std.bytes.of_str(vendor)
+    let dbytes = std.bytes.of_str(device)
+    let n = data.len()
+    let vendor_found = false
+    let have_name = false
+    let name_start: u64 = 0
+    let name_end: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let lend = std.bytes.find_byte(data, pos, n, '\n')
+        if lend > pos && data[pos] != '#' {
+            if data[pos] != '\t' {
+                vendor_found = false
+                if starts_at_bounded(data, pos, lend, vbytes) {
+                    vendor_found = true
+                    if find_double_space(data, pos, lend) is .Some(p2) {
+                        have_name = true
+                        name_start = p2 + 2
+                        name_end = lend
+                    }
+                }
+            } else if vendor_found && lend - pos > 1 && data[pos + 1] != '\t' {
+                let dstart = pos + 1
+                if starts_at_bounded(data, dstart, lend, dbytes) {
+                    if find_double_space(data, pos, lend) is .Some(p2) {
+                        let vname = if have_name { bytes_to_str(data[name_start..name_end]) } else { "" }
+                        let dname = bytes_to_str(data[p2 + 2..lend])
+                        return .Some((vname, dname))
+                    }
+                }
+            }
+        }
+        if lend >= n { break }
+        pos = lend + 1
+    }
+    .None
+}
+
+/// `pci.ids` scan: jump straight to vendor lines, then walk only that vendor's device lines.
+priv fn pci_scan(data: [u8], vendor: str, device: str) -> Option<(str, str)> {
+    if vendor.len() == 0 || device.len() == 0 {
+        return pci_scan_linear(data, vendor, device)
+    }
+    let vbytes = std.bytes.of_str(vendor)
+    let dbytes = std.bytes.of_str(device)
+    let needle_b = std.bytes.Bytes.new()
+    needle_b.push_byte('\n')
+    needle_b.push_bytes(vbytes)
+    let needle = needle_b.view_of()
+    let n = data.len()
+    let from: u64 = 0
+    let have_name = false
+    let name_start: u64 = 0
+    let name_end: u64 = 0
+    loop {
+        let line_start: u64 = if from == 0 && starts_at(data, 0, vbytes) {
+            0
+        } else {
+            let search_from = if from == 0 { 0 } else { from - 1 }
+            let p = std.bytes.find(data, search_from, n, needle)
+            if p == n { return .None }
+            p + 1
+        }
+        let line_end = std.bytes.find_byte(data, line_start, n, '\n')
+        if find_double_space(data, line_start, line_end) is .Some(p2) {
+            have_name = true
+            name_start = p2 + 2
+            name_end = line_end
+        }
+        let cur = if line_end < n { line_end + 1 } else { n }
+        let restart = n
+        let found: Option<(u64, u64)> = .None
+        while cur < n {
+            let lend = std.bytes.find_byte(data, cur, n, '\n')
+            if lend == cur || data[cur] == '#' {
+                cur = if lend < n { lend + 1 } else { n }
+                continue
+            }
+            if data[cur] != '\t' {
+                restart = cur
+                break
+            }
+            if lend - cur > 1 && data[cur + 1] != '\t' {
+                let dstart = cur + 1
+                if starts_at_bounded(data, dstart, lend, dbytes) {
+                    if find_double_space(data, cur, lend) is .Some(p2) {
+                        found = .Some((p2 + 2, lend))
+                        break
+                    }
+                }
+            }
+            cur = if lend < n { lend + 1 } else { n }
+        }
+        if found is .Some(r) {
+            let vname = if have_name { bytes_to_str(data[name_start..name_end]) } else { "" }
+            let dname = bytes_to_str(data[r.0..r.1])
+            return .Some((vname, dname))
+        }
+        if restart == n { return .None }
+        from = restart
+    }
+}
+
+priv fn open_ro(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+}
+
+priv const PCI_IDS: [str; 4] = [
+    "/usr/share/hwdata/pci.ids",
+    "/usr/share/misc/pci.ids",
+    "/usr/share/pci.ids",
+    "/run/current-system/sw/share/pci.ids",
+]
+
+/// The kernel's list of every PCI device: its bus and slot, vendor and device ids, interrupt, seven
+/// region addresses, seven region sizes and driver, all in hex. `None` when it can't be read.
+pub fn devices() -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    if std.os.target() is .MacOs | .Windows { return .None }
+    let fd = open_ro("/proc/bus/pci/devices") catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    let list = std.bytes.Bytes.with_capacity(16384)
+    while true {
+        let got = list.read_from_borrowed_fd(std.os.Fd.borrow(fd), 8192) catch { std.os.Errno { .. } => return .None }
+        if got == 0 { break }
+    }
+    .Some(list)
+}
+
+/// Which devices have a memory or port region, by bus and slot. A graphics card does; most of the
+/// others are bridges without any.
+priv fn with_regions(list: std.bytes.Bytes) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let address: u32 = 0
+    let column: u64 = 0
+    let has_region = false
+    for byte in list.view_of() {
+        if byte == '\n' {
+            if has_region { found.push(address) }
+            address = 0
+            column = 0
+            has_region = false
+        } else if byte == '\t' {
+            column += 1
+        } else if column == 0 {
+            address = (address << 4) | hex_digit(byte)
+        } else if column >= 10 && column < 17 && byte != ' ' && byte != '0' {
+            has_region = true
+        }
+    }
+    found
+}
+
+priv fn hex_digit(byte: u8) -> u32 {
+    if byte >= '0' && byte <= '9' { return (byte - '0').to_u32() }
+    if byte >= 'a' && byte <= 'f' { return (byte - 'a').to_u32() + 10 }
+    0
+}
+
+/// Bus and slot of a device directory such as `0000:0d:00.0`, as `devices` writes them.
+priv fn address_of(name: str) -> u32 {
+    let n = name.len()
+    if n < 7 { return 0 }
+    let bus = (hex_digit(name.byte(n - 7)) << 4) | hex_digit(name.byte(n - 6))
+    let slot = (hex_digit(name.byte(n - 4)) << 4) | hex_digit(name.byte(n - 3))
+    (bus << 8) | (slot << 3) | hex_digit(name.byte(n - 1))
+}
+
+/// Identifies everything `model` goes by: each device's address and ids, and the pci.ids database.
+/// `None` when that can't be told.
+pub fn hardware_mark(list: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() is .MacOs | .Windows { return .None }
+    // The rest of a line changes between boots.
+    let hash: u64 = 14695981039346656037
+    let tabs: u64 = 0
+    for byte in list.view_of() {
+        if byte == '\n' { tabs = 0 } else if byte == '\t' { tabs += 1 } else if tabs > 1 { continue }
+        hash = std.u64.wrapping_mul(hash ^ byte.to_u64(), 1099511628211)
+    }
+    for path in PCI_IDS {
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+            .Ok(st) => return .Some("$hash ${st.dev}:${st.inode}:${st.changed.ns}:${st.len}"),
+            .Err(e) => if !(e.kind is .NotFound) && !(e.kind is .NotDir) { return .None },
+        }
+    }
+    .Some("$hash")
+}
+
+priv fn lookup_pci_names(vendor_id: str, device_id: str) -> Option<(str, str)> needs { std.os.Libc } {
+    let vendor = if std.text.starts_with(vendor_id, "0x") { vendor_id[2..] } else { vendor_id }
+    let device = if std.text.starts_with(device_id, "0x") { device_id[2..] } else { device_id }
+    for path in PCI_IDS {
+        let fd = open_ro(path) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT || code == std.os.ENOTDIR { continue }
+                return .None
+            }
+        }
+        let st = std.os.Fd.borrow(fd).fstat() catch {
+            std.os.Errno { .. } => {
+                std.os.close_quiet(move fd)
+                return .None
+            }
+        }
+        let len = std.sys.stat_size(st)
+        if len <= 0 {
+            std.os.close_quiet(move fd)
+            return .None
+        }
+        let map = std.os.mmap_ro_fd(std.os.Fd.borrow(fd), len.to_u64()) catch {
+            std.os.Errno { .. } => {
+                std.os.close_quiet(move fd)
+                return .None
+            }
+        }
+        std.os.close_quiet(move fd)
+        let res = {
+            let data = map.view_of()
+            pci_scan(data, vendor, device)
+        }
+        let _ = map.close() catch { std.os.Errno { .. } => return res }
+        return res
+    }
+    .None
+}
+
+/// Trim leading and trailing ` \t\n\r` from `s[from..to]` (all-whitespace stays unchanged).
+priv fn trim_range(s: str, from: u64, to: u64) -> str {
+    let last: Option<u64> = .None
+    let k = from
+    while k < to {
+        if !is_space(s.byte(k)) { last = .Some(k) }
+        k += 1
+    }
+    let .Some(idx) = last else { return own_range(s, from, to) }
+    let b = idx + 1
+    let a = from
+    let j = from
+    while j < b {
+        if !is_space(s.byte(j)) { a = j; break }
+        j += 1
+    }
+    own_range(s, a, b)
+}
+
+/// `NVIDIA Corporation` as `NVIDIA`, `Red Hat, Inc.` as `Red Hat`.
+priv fn short_vendor(vendor: str) -> str {
+    let end = std.text.find_byte_in(vendor, 0, vendor.len(), ',')
+    let name = trim_range(vendor, 0, end)
+    while true {
+        let space = std.text.rfind(name, " ") catch { std.NotFound { .. } => break }
+        let last = name[space + 1..].clone()
+        let company = for word in ["Corporation", "Corp.", "Corp", "Inc.", "Inc", "Ltd.", "Ltd", "Limited", "Co.", "Technology", "Technologies", "Electronics", "Systems", "Semiconductor"] {
+            if last == word { break true }
+        } else { false }
+        if !company { break }
+        name = trim_range(name, 0, space)
+    }
+    name
+}
+
+priv fn clean_model(vendor: str, device: str) -> str {
+    let vend: str = vendor.clone()
+    if std.text.contains(vendor, "[AMD/ATI]") {
+        vend = "AMD"
+    } else {
+        vend = short_vendor(vendor)
+    }
+    let dev: str = device.clone()
+    let dl = device.len()
+    let i: u64 = 0
+    while i < dl {
+        if device.byte(i) == '[' {
+            let j = i + 1
+            while j < dl {
+                if device.byte(j) == ']' {
+                    dev = own_range(device, i + 1, j)
+                    break
+                }
+                j += 1
+            }
+            break
+        }
+        i += 1
+    }
+    let v = trim_range(vend, 0, vend.len())
+    let d = trim_range(dev, 0, dev.len())
+    let out = std.bytes.Bytes.new()
+    out.push_str(v)
+    out.push_byte(' ')
+    out.push_str(d)
+    out.into_str_lossy()
+}
+
+/// The first graphics card's name. `list` is what `devices` gave, if it was asked, and saves opening
+/// the devices that can't be one.
+pub fn model(list: Option<std.bytes.Bytes>) -> str needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.gpu_model()? }
+    let dir_fd = std.os.DirFd.open_dir("/sys/bus/pci/devices") catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                fail drac.Error.new(.NotFound, "PCI device path '/sys/bus/pci/devices' not found.")
+            }
+            fail drac.Error.new(.NotFound, "No compatible GPU found in /sys/bus/pci/devices.")
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let bdir = std.os.DirFd.borrow_dir(dir_fd)
+    let names = drac.probe.os.names_in(std.os.BorrowedDirFd.raw_fd(bdir))
+    if list is .Some(l) {
+        let likely = with_regions(l)
+        for name in names {
+            if likely.contains(address_of(name)) && name_card(bdir, name) is .Some(card) { return card }
+        }
+    }
+    for name in names {
+        if name_card(bdir, name) is .Some(card) { return card }
+    }
+    fail drac.Error.new(.NotFound, "No compatible GPU found in /sys/bus/pci/devices.")
+}
+
+/// The name of device `name` if it's a graphics card.
+priv fn name_card(bdir: std.os.BorrowedDirFd, name: str) -> Option<str> needs { std.os.Libc } {
+    let class = read_sys_at(bdir, std.bytes.of_str("$name/class")) ?? return .None
+    if !class.starts_with("0x03") { return .None }
+    let vendor = read_sys_at(bdir, std.bytes.of_str("$name/vendor")) ?? return .None
+    if read_sys_at(bdir, std.bytes.of_str("$name/device")) is .Some(device) && lookup_pci_names(vendor, device) is .Some(pair) {
+        return .Some(clean_model(pair.0, pair.1))
+    }
+    if vendor == "0x1002" { return .Some("AMD") }
+    if vendor == "0x10de" { return .Some("NVIDIA") }
+    if vendor == "0x8086" { return .Some("Intel") }
+    .None
+}

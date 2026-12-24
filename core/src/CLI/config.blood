@@ -1,0 +1,815 @@
+/// The user's `config.toml`, shared with the C++ program.
+namespace draconis.config
+
+@derive(Copy, Eq, Show)
+pub enum LogoProtocol { Kitty, KittyDirect, Iterm2 }
+
+@derive(Show)
+pub struct Logo {
+    pub path: Option<str>
+    pub protocol: LogoProtocol
+    pub width: Option<u32>
+    pub height: Option<u32>
+}
+
+@derive(Show)
+pub struct LayoutRow {
+    pub key: str
+    pub label: Option<str>
+    pub icon: Option<str>
+    pub color: drac.Color
+    pub auto_wrap: bool
+}
+
+@derive(Show)
+pub struct LayoutGroup {
+    pub name: str
+    pub rows: Vec<LayoutRow>
+}
+
+@derive(Show)
+pub struct Config {
+    pub name: str
+    pub language: Option<str>
+    pub logo: Logo
+    pub responsive: bool
+    /// Columns the box may take, borders included, before long values wrap; 0 for as many as they need.
+    pub max_width: u32
+    pub layout: Vec<LayoutGroup>
+    pub packages: Vec<drac.packages.Manager>
+    pub plugins_enabled: bool
+    pub plugins_auto_load: Vec<str>
+    /// Each `[plugins.<name>]` table as its own TOML document.
+    pub plugin_tables: Vec<drac.Pair>
+}
+
+priv fn ascii_eq_ci(s: str, lower: str) -> bool {
+    if s.len() != lower.len() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// `kitty`, `kitty-direct` or `iterm2` in any case; anything else is `Kitty`.
+pub fn LogoProtocol.from_name(name: str) -> LogoProtocol {
+    if ascii_eq_ci(name, "kitty-direct") { return .KittyDirect }
+    if ascii_eq_ci(name, "iterm2") { return .Iterm2 }
+    .Kitty
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    let out = std.text.with_capacity(base.len() + child.len() + 1)
+    out.push(base)
+    if base.len() > 0 && !base.ends_with("/") { out.push_byte('/') }
+    out.push(child)
+    out
+}
+
+priv fn parent_dir(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            if i == 0 { return "/" }
+            let v: view str = p[0..i]
+            return v.to_owned()
+        }
+    }
+    "."
+}
+
+priv fn exists_quiet(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The active config file's path, whether or not it exists yet.
+pub fn path() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .Windows { return windows_path() }
+    let first: Option<str> = .None
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let p = join_path(xdg, "draconis++/config.toml")
+        if exists_quiet(p) { return p }
+        first = .Some(p)
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let p = join_path(home, ".config/draconis++/config.toml")
+        if exists_quiet(p) { return p }
+        if first.is_none() { first = .Some(p) }
+        let old = join_path(home, ".draconis++/config.toml")
+        if exists_quiet(old) { return old }
+    }
+    let local = "./config.toml"
+    if exists_quiet(local) { return local }
+    first ?? local
+}
+
+priv fn windows_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) { candidates.push("$dir/draconis++/config.toml") }
+    if std.sys.Env.var("USERPROFILE") is .Some(dir) {
+        candidates.push("$dir/.config/draconis++/config.toml")
+        candidates.push("$dir/AppData/Local/draconis++/config.toml")
+    }
+    if std.sys.Env.var("APPDATA") is .Some(dir) { candidates.push("$dir/draconis++/config.toml") }
+    candidates.push("./config.toml")
+    for candidate in candidates {
+        if exists_quiet(candidate) { return candidate.clone() }
+    }
+    candidates[0].clone()
+}
+
+priv const DEFAULT_MAX_WIDTH: u32 = 60
+
+/// The defaults, for `name`.
+pub fn Config.default_for(name: str) -> Config {
+    Config {
+        name: name.clone(),
+        language: .None,
+        logo: Logo { path: .None, protocol: .Kitty, width: .None, height: .None },
+        responsive: true,
+        max_width: DEFAULT_MAX_WIDTH,
+        layout: [],
+        packages: [],
+        plugins_enabled: true,
+        plugins_auto_load: [],
+        plugin_tables: [],
+    }
+}
+
+// ---- TOML reading -------------------------------------------------------------------------------
+
+priv fn parse_fail() -> drac.Error { drac.Error.new(.ParseError, "syntax_error") }
+
+priv fn toml_error_code(text: str, e: toml.Error) -> str {
+    if e.msg == "control character in a string" { return "invalid_control_character" }
+    if e.msg == "unterminated array" || e.msg == "unterminated inline table" { return "unexpected_end" }
+    if e.msg == "expected a value" && e.offset >= text.len() { return "unexpected_end" }
+    if e.msg == "value nests deeper than 64 levels" { return "exceeded_max_recursive_depth" }
+    "syntax_error"
+}
+
+// `glz::format_error`: `line:column: code`, the source line, and a caret.
+priv fn glaze_error_text(text: str, offset: u64, code: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(160)
+    if offset >= n {
+        out.push_str("index ")
+        out.push_u64(offset)
+        out.push_str(": ")
+        out.push_str(code)
+        return out.into_str_lossy()
+    }
+    let line_start: u64 = 0
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < offset {
+        if text.byte(i) == '\n' {
+            line += 1
+            line_start = i + 1
+        }
+        i += 1
+    }
+    let column = offset - line_start + 1
+    let ctx_end = match find_byte_in(text, offset + 1, n, '\n') {
+        .Some(v) => v,
+        .None => n,
+    }
+    let ctx_begin = line_start
+    let front_trunc: u64 = 0
+    let rear_trunc: u64 = 0
+    if ctx_end - ctx_begin > 64 {
+        if column <= 32 {
+            rear_trunc = 64
+            ctx_end = ctx_begin + 64
+        } else {
+            front_trunc = column - 32
+            ctx_begin += front_trunc
+            if ctx_end - ctx_begin > 64 {
+                rear_trunc = front_trunc + 64
+                ctx_end = line_start + rear_trunc
+            }
+        }
+    }
+    out.push_u64(line)
+    out.push_byte(':')
+    out.push_u64(column)
+    out.push_str(": ")
+    out.push_str(code)
+    out.push_byte('\n')
+    if front_trunc > 0 {
+        out.push_str("...")
+    } else {
+        out.push_str("   ")
+    }
+    let k = ctx_begin
+    while k < ctx_end {
+        let c = text.byte(k)
+        if c == '\t' {
+            out.push_byte(32)
+        } else {
+            out.push_byte(c)
+        }
+        k += 1
+    }
+    if front_trunc > 0 && rear_trunc > 0 {
+        out.push_str("...")
+    }
+    out.push_str("\n   ")
+    let pad = column - 1 - front_trunc
+    let p: u64 = 0
+    while p < pad {
+        out.push_byte(32)
+        p += 1
+    }
+    out.push_byte('^')
+    out.into_str_lossy()
+}
+
+priv fn toml_error_text(text: str, e: toml.Error) -> str {
+    glaze_error_text(text, e.offset, toml_error_code(text, e))
+}
+
+priv fn find_entry(entries: Vec<toml.Entry>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn field_str(entries: Vec<toml.Entry>, key: str) -> Option<str> fails { drac.Error } {
+    let .Some(i) = find_entry(entries, key) else { return .None }
+    if entries[i].value is toml.Value.Str { v: s } {
+        return .Some(s.clone())
+    }
+    fail parse_fail()
+}
+
+priv fn field_bool(entries: Vec<toml.Entry>, key: str) -> Option<bool> fails { drac.Error } {
+    let .Some(i) = find_entry(entries, key) else { return .None }
+    if entries[i].value is toml.Value.Bool { v: b } { return .Some(b) }
+    fail parse_fail()
+}
+
+priv fn field_u32(entries: Vec<toml.Entry>, key: str) -> Option<u32> fails { drac.Error } {
+    let .Some(i) = find_entry(entries, key) else { return .None }
+    if entries[i].value is toml.Value.Int { v: n } {
+        if n < 0 || n > 4294967295 { fail parse_fail() }
+        return .Some(n.to_u32())
+    }
+    fail parse_fail()
+}
+
+priv fn field_str_array(entries: Vec<toml.Entry>, key: str) -> Option<Vec<str>> fails { drac.Error } {
+    let .Some(i) = find_entry(entries, key) else { return .None }
+    if entries[i].value is toml.Value.Array { items } {
+        let out: Vec<str> = []
+        let j: u64 = 0
+        while j < items.len() {
+            if items[j] is toml.Value.Str { v: s } {
+                out.push(s.clone())
+            } else {
+                fail parse_fail()
+            }
+            j += 1
+        }
+        return .Some(out)
+    }
+    fail parse_fail()
+}
+
+priv fn parse_general(entries: Vec<toml.Entry>) -> (Option<str>, Option<str>) fails { drac.Error } {
+    let .Some(i) = find_entry(entries, "general") else { return (.None, .None) }
+    if entries[i].value is toml.Value.Table { entries: ge } {
+        let name = field_str(ge, "name")?
+        let language = field_str(ge, "language")?
+        (name, language)
+    } else {
+        fail parse_fail()
+    }
+}
+
+priv fn parse_logo(entries: Vec<toml.Entry>) -> Logo fails { drac.Error } {
+    let logo = Logo { path: .None, protocol: .Kitty, width: .None, height: .None }
+    let .Some(i) = find_entry(entries, "logo") else { return logo }
+    if entries[i].value is toml.Value.Table { entries: le } {
+        let path = field_str(le, "path")?
+        let protocol = field_str(le, "protocol")?
+        let width = field_u32(le, "width")?
+        let height = field_u32(le, "height")?
+        let path_opt: Option<str> = match path { .Some(p) => if p.is_empty() { Option.None } else { Option.Some(p) }, .None => Option.None }
+        let proto: LogoProtocol = match protocol { .Some(p) => LogoProtocol.from_name(p), .None => .Kitty }
+        let width_opt: Option<u32> = match width { .Some(w) => if w == 0 { Option.None } else { Option.Some(w) }, .None => Option.None }
+        let height_opt: Option<u32> = match height { .Some(h) => if h == 0 { Option.None } else { Option.Some(h) }, .None => Option.None }
+        return Logo { path: path_opt, protocol: proto, width: width_opt, height: height_opt }
+    }
+    fail parse_fail()
+}
+
+priv fn parse_packages(entries: Vec<toml.Entry>) -> Vec<drac.packages.Manager> needs { std.Log } fails { drac.Error } {
+    let out: Vec<drac.packages.Manager> = []
+    let .Some(i) = find_entry(entries, "packages") else { return out }
+    if entries[i].value is toml.Value.Table { entries: pe } {
+        let enabled = field_str_array(pe, "enabled")?
+        let .Some(names) = enabled else { return out }
+        let j: u64 = 0
+        while j < names.len() {
+            match drac.packages.Manager.from_name_anywhere(names[j]) {
+                .Some(m) => {
+                    if !drac.packages.available().contains(m) {
+                        std.Log.log(.Info, "getInstance", "Package manager in config that this system doesn't have: ${names[j]}")
+                    }
+                    if !out.contains(m) { out.push(m) }
+                },
+                .None => std.Log.log(.Warn, "getInstance", "Unknown package manager in config: ${names[j]}"),
+            }
+            j += 1
+        }
+        return out
+    }
+    fail parse_fail()
+}
+
+priv fn parse_layout_row(entries: Vec<toml.Entry>) -> Option<LayoutRow> fails { drac.Error } {
+    let key = match field_str(entries, "key")? { .Some(k) => k, .None => "" }
+    if key.is_empty() { return .None }
+    let label_raw = field_str(entries, "label")?
+    let icon_raw = field_str(entries, "icon")?
+    let color_raw = field_str(entries, "color")?
+    let auto_wrap = match field_bool(entries, "auto_wrap")? { .Some(b) => b, .None => false }
+    let label_opt: Option<str> = match label_raw { .Some(l) => if l.is_empty() { Option.None } else { Option.Some(l) }, .None => Option.None }
+    let icon_opt: Option<str> = match icon_raw { .Some(v) => if v.is_empty() { Option.None } else { Option.Some(v) }, .None => Option.None }
+    let color = drac.Color.White
+    match color_raw {
+        .Some(c) => {
+            if !c.is_empty() {
+                match draconis.ui.text.color_named(c) {
+                    .Some(parsed) => color = parsed,
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    .Some(LayoutRow { key, label: label_opt, icon: icon_opt, color, auto_wrap })
+}
+
+priv fn parse_ui(entries: Vec<toml.Entry>) -> (bool, u32, Vec<LayoutGroup>) fails { drac.Error } {
+    let out: Vec<LayoutGroup> = []
+    let .Some(ui_idx) = find_entry(entries, "ui") else { return (true, DEFAULT_MAX_WIDTH, out) }
+    if !(entries[ui_idx].value is toml.Value.Table { .. }) { fail parse_fail() }
+    if entries[ui_idx].value is toml.Value.Table { entries: ue } {
+        let responsive = match field_bool(ue, "responsive")? { .Some(b) => b, .None => true }
+        let max_width = field_u32(ue, "max_width")? ?? DEFAULT_MAX_WIDTH
+        let .Some(li) = find_entry(ue, "layout") else { return (responsive, max_width, out) }
+        if !(ue[li].value is toml.Value.Array { .. }) { fail parse_fail() }
+        if ue[li].value is toml.Value.Array { items } {
+            let gi: u64 = 0
+            while gi < items.len() {
+                if !(items[gi] is toml.Value.Table { .. }) { fail parse_fail() }
+                if items[gi] is toml.Value.Table { entries: ge } {
+                    let gname = match field_str(ge, "name")? { .Some(n) => n, .None => "" }
+                    let rows: Vec<LayoutRow> = []
+                    match find_entry(ge, "rows") {
+                        .Some(ri) => {
+                            if !(ge[ri].value is toml.Value.Array { .. }) { fail parse_fail() }
+                            if ge[ri].value is toml.Value.Array { items: rowvals } {
+                                let rj: u64 = 0
+                                while rj < rowvals.len() {
+                                    if !(rowvals[rj] is toml.Value.Table { .. }) { fail parse_fail() }
+                                    if rowvals[rj] is toml.Value.Table { entries: re } {
+                                        match parse_layout_row(re)? {
+                                            .Some(row) => rows.push(row),
+                                            .None => {},
+                                        }
+                                    }
+                                    rj += 1
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    out.push(LayoutGroup { name: gname, rows })
+                }
+                gi += 1
+            }
+        }
+        return (responsive, max_width, out)
+    }
+    fail parse_fail()
+}
+
+// ---- Plugin table extraction --------------------------------------------------------------------
+
+priv struct TableBuf {
+    name: str
+    body: std.bytes.Bytes
+}
+
+priv fn find_byte_in(s: str, from: u64, to: u64, b: u8) -> Option<u64> {
+    let i = from
+    while i < to {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn trim_bounds(s: str, from: u64, to: u64) -> (u64, u64) {
+    let start = from
+    let end = to
+    while start < end {
+        let c = s.byte(start)
+        if c == ' ' || c == '\t' || c == '\r' { start += 1 } else { break }
+    }
+    while end > start {
+        let c = s.byte(end - 1)
+        if c == ' ' || c == '\t' || c == '\r' { end -= 1 } else { break }
+    }
+    (start, end)
+}
+
+priv fn starts_with_at(s: str, at: u64, end: u64, pat: str) -> bool {
+    if pat.len() > end - at { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if s.byte(at + i) != pat.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn own_range(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+priv fn find_table_buf(entries: Vec<TableBuf>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// Collects each [plugins.<name>] table, plus its sub-tables, from the raw config
+// text. Sub-table headers are re-rooted ([plugins.weather.x] -> [x]) so a plugin
+// receives a standalone document with its own keys at the top level.
+priv fn extract_plugin_tables(text: str) -> Vec<drac.Pair> {
+    let tables: Vec<TableBuf> = []
+    let current: Option<u64> = .None
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let line_end = match find_byte_in(text, pos, n, '\n') {
+            .Some(i) => i,
+            .None => n,
+        }
+        let (ts, te) = trim_bounds(text, pos, line_end)
+        if ts >= te || text.byte(ts) != '[' {
+            match current {
+                .Some(idx) => {
+                    tables[idx].body.push_str_range(text, pos, line_end - pos)
+                    tables[idx].body.push_byte('\n')
+                },
+                .None => {},
+            }
+            pos = line_end + 1
+            continue
+        }
+        let array_table = ts + 1 < te && text.byte(ts + 1) == '['
+        let opener_len: u64 = if array_table { 2 } else { 1 }
+        current = .None
+        let close = if array_table {
+            let i = ts + opener_len
+            let found: Option<u64> = .None
+            while i + 1 < te {
+                if text.byte(i) == ']' && text.byte(i + 1) == ']' {
+                    found = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            found
+        } else {
+            let i = ts + opener_len
+            let found: Option<u64> = .None
+            while i < te {
+                if text.byte(i) == ']' {
+                    found = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            found
+        }
+        let .Some(close_idx) = close else {
+            pos = line_end + 1
+            continue
+        }
+        let (hs, he) = trim_bounds(text, ts + opener_len, close_idx)
+        if !starts_with_at(text, hs, he, "plugins.") {
+            pos = line_end + 1
+            continue
+        }
+        let rest_start = hs + 8
+        let dot = find_byte_in(text, rest_start, he, '.')
+        let name_end = match dot {
+            .Some(d) => d,
+            .None => he,
+        }
+        let (ns, ne) = trim_bounds(text, rest_start, name_end)
+        if ns >= ne {
+            pos = line_end + 1
+            continue
+        }
+        let name = own_range(text, ns, ne)
+        let idx = match find_table_buf(tables, name) {
+            .Some(i) => i,
+            .None => {
+                tables.push(TableBuf { name, body: std.bytes.Bytes.new() })
+                tables.len() - 1
+            },
+        }
+        match dot {
+            .Some(d) => {
+                let opener = if array_table { "[[" } else { "[" }
+                let closer = if array_table { "]]" } else { "]" }
+                tables[idx].body.push_str(opener)
+                let (rs, re) = trim_bounds(text, d + 1, he)
+                tables[idx].body.push_str_range(text, rs, re - rs)
+                tables[idx].body.push_str(closer)
+                tables[idx].body.push_byte('\n')
+            },
+            .None => {},
+        }
+        current = .Some(idx)
+        pos = line_end + 1
+    }
+    let out: Vec<drac.Pair> = []
+    let i: u64 = 0
+    while i < tables.len() {
+        let body = tables[i].body.to_str() ?? ""
+        out.push(drac.Pair { key: tables[i].name.clone(), value: body })
+        i += 1
+    }
+    out.sort_by({ (a: drac.Pair, b: drac.Pair) -> std.Ordering => std.text.cmp(a.key, b.key) })
+    out
+}
+
+/// The config `text` describes, with `name` standing in when it sets none.
+pub fn parse(text: str, name: str) -> Config needs { std.Log } fails { drac.Error } {
+    if text.len() == 0 {
+        fail drac.Error.new(.ParseError, "index 0: no_read_input")
+    }
+    let root = toml.parse_with(text, .V1_1) catch {
+        e => fail drac.Error.new(.ParseError, toml_error_text(text, e)),
+    }
+    let toml.Value.Table { entries } = root else { fail parse_fail() }
+    let (toml_name, language) = parse_general(entries)?
+    let logo = parse_logo(entries)?
+    let packages = parse_packages(entries)?
+    let (responsive, max_width, layout) = parse_ui(entries)?
+
+    let plugins_enabled = true
+    let plugins_auto_load: Vec<str> = []
+    match find_entry(entries, "plugins") {
+        .Some(pi) => {
+            if entries[pi].value is toml.Value.Table { entries: pe } {
+                match field_bool(pe, "enabled")? {
+                    .Some(b) => plugins_enabled = b,
+                    .None => {},
+                }
+                match field_str_array(pe, "auto_load")? {
+                    .Some(v) => plugins_auto_load = v,
+                    .None => {},
+                }
+            } else {
+                fail parse_fail()
+            }
+        },
+        .None => {},
+    }
+    let plugin_tables = extract_plugin_tables(text)
+
+    let resolved_name = match toml_name {
+        .Some(n) => if n.is_empty() { name.clone() } else { n },
+        .None => name.clone(),
+    }
+    let language_opt: Option<str> = match language {
+        .Some(l) => if l.is_empty() { Option.None } else { Option.Some(l) },
+        .None => Option.None,
+    }
+    Config {
+        name: resolved_name,
+        language: language_opt,
+        logo,
+        responsive,
+        max_width,
+        layout,
+        packages,
+        plugins_enabled,
+        plugins_auto_load,
+        plugin_tables,
+    }
+}
+
+// ---- Loading and the default file ---------------------------------------------------------------
+
+priv fn default_name() -> str needs { std.sys.Fs, std.sys.Env, std.Log, drac.libc.Sys } {
+    if std.os.target() is .Windows { return try { drac.native.user()? } catch { drac.Error { .. } => "User" } }
+    std.Log.log(.Debug, "getDefaultName", "Getting default name from system")
+    let uid = drac.libc.Sys.getuid()
+    let passwd = std.sys.Fs.read_text("/etc/passwd") ?? ""
+    match passwd_name_for_uid(passwd, uid) {
+        .Some(n) => return n,
+        .None => {},
+    }
+    match std.sys.Env.var("USER") {
+        .Some(u) => return u,
+        .None => {},
+    }
+    match std.sys.Env.var("LOGNAME") {
+        .Some(l) => return l,
+        .None => {},
+    }
+    "User"
+}
+
+priv fn passwd_name_for_uid(text: str, uid: u32) -> Option<str> {
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let end = match find_byte_in(text, pos, n, '\n') {
+            .Some(i) => i,
+            .None => n,
+        }
+        let c1 = find_byte_in(text, pos, end, ':')
+        if c1 is .Some(i1) {
+            let c2 = find_byte_in(text, i1 + 1, end, ':')
+            if c2 is .Some(i2) {
+                let c3 = find_byte_in(text, i2 + 1, end, ':')
+                let uid_end = match c3 {
+                    .Some(i3) => i3,
+                    .None => end,
+                }
+                let i = i2 + 1
+                let digits: u64 = 0
+                let value: u64 = 0
+                let ok = true
+                while i < uid_end {
+                    let c = text.byte(i)
+                    if c < '0' || c > '9' {
+                        ok = false
+                        break
+                    }
+                    if value > 4294967295 {
+                        ok = false
+                        break
+                    }
+                    value = value * 10 + (c - '0').to_u64()
+                    digits += 1
+                    i += 1
+                }
+                if ok && digits > 0 && value == uid.to_u64() {
+                    return .Some(own_range(text, pos, i1))
+                }
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn push_toml_string(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 0 {
+            // Glaze writes a null byte as nothing.
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+}
+
+priv fn default_config_text(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + name.len())
+    out.push_str("[general]\nname = \"")
+    push_toml_string(mut out, name)
+    out.push_str("\"\nlanguage = \"\"\n\n[logo]\npath = \"\"\nprotocol = \"\"\nwidth = 0\nheight = 0\n\n[packages]\nenabled = []\n\n[plugins]\nenabled = true\nauto_load = []\n\n[ui]\nresponsive = true\nmax_width = 60\nlayout = []\n")
+    out.into_str_lossy()
+}
+
+priv fn create_default(config_path: str, name: str) -> bool needs { std.sys.Fs, std.Log } {
+    let dir = parent_dir(config_path)
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => {
+            let msg = e.kind.message()
+            if e.kind is std.sys.IoKind.Exists {
+                let parent_not_dir: bool = try {
+                    let _ = std.sys.Fs.stat(dir)?
+                    false
+                } catch {
+                    se => se.kind is std.sys.IoKind.NotDir,
+                }
+                if parent_not_dir {
+                    msg = "Not a directory"
+                }
+            }
+            std.Log.log(.Error, "CreateDefaultConfig", "Failed to create config directory: ${msg}")
+            return false
+        },
+    }
+    let text = default_config_text(name)
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(config_path, bytes) catch {
+        e => {
+            let _ = e
+            let detail = glaze_error_text(text, 0, "file_open_failure")
+            std.Log.log(.Error, "CreateDefaultConfig", "Failed to write default config: ${detail}")
+            return false
+        },
+    }
+    std.Log.log(.Info, "CreateDefaultConfig", "Created default config file at ${config_path}")
+    true
+}
+
+priv fn load_missing(config_path: str) -> Config needs { std.sys.Fs, std.sys.Env, std.Log, drac.libc.Sys } {
+    std.Log.log(.Info, "getInstance", "Config file not found at ${config_path}, creating defaults.")
+    let name = default_name()
+    if create_default(config_path, name) {
+        if std.Log.enabled(.Debug, "getInstance") {
+            std.Log.log(.Debug, "getInstance", "Config loaded from ${config_path}")
+        }
+    }
+    Config.default_for(name)
+}
+
+/// The `[plugins.<id>]` table, or an empty text.
+pub fn Config.table(c: Config, id: str) -> str {
+    for table in c.plugin_tables {
+        if table.key == id { return table.value.clone() }
+    }
+    ""
+}
+
+/// Loads the config, writing the default file on the first run. Falls back to the defaults.
+pub fn load() -> Config needs { std.sys.Fs, std.sys.Env, std.Log, drac.libc.Sys } {
+    if draconis.baked.ENABLED {
+        let cfg = draconis.baked.config()
+        if cfg.name.is_empty() { cfg.name = default_name() }
+        return cfg
+    }
+    let config_path = path()
+    let text = std.sys.Fs.read_text(config_path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound || !exists_quiet(config_path) {
+                return load_missing(config_path)
+            }
+            std.Log.log(.Error, "getInstance", "Failed to read config file: ${config_path}")
+            return Config.default_for(default_name())
+        },
+        std.Malformed { .. } => {
+            std.Log.log(.Error, "getInstance", "Failed to parse config file: input is not valid UTF-8")
+            return Config.default_for(default_name())
+        },
+    }
+    let cfg = parse(text, "") catch {
+        e => {
+            std.Log.log(.Error, "getInstance", "Failed to parse config file: ${e.message}")
+            return Config.default_for(default_name())
+        },
+    }
+    if std.Log.enabled(.Debug, "getInstance") {
+        std.Log.log(.Debug, "getInstance", "Config loaded from ${config_path}")
+    }
+    if cfg.name.is_empty() {
+        cfg.name = default_name()
+    }
+    cfg
+}

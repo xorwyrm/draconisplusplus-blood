@@ -1,0 +1,400 @@
+/// The `vpn_info` info provider.
+namespace vpn_info
+
+pub fn metadata() -> drac.PluginMeta {
+    drac.PluginMeta {
+        id: "vpn_info",
+        name: "VPN Info",
+        version: "0.1.0",
+        author: "Bit",
+        description: "Detects VPN-like network interfaces",
+        kind: .InfoProvider,
+        needs_network: true,
+        needs_filesystem: false,
+        needs_admin: false,
+        needs_caching: false,
+        fields: ["active", "interfaces"],
+    }
+}
+
+priv struct VpnInterface {
+    name: str
+    kind: str
+    display_name: str
+    active: bool
+}
+
+priv struct Classified {
+    kind: str
+    display_name: str
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 11 || b == 12 || b == '\r'
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// `std::stoul(token, nullptr, 0)`: base-0 digits up to the first non-digit.
+priv fn parse_base0(token: str) -> Option<u64> {
+    let n = token.len()
+    let i: u64 = 0
+    while i < n && is_space_byte(token.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let neg = false
+    let sign = token.byte(i)
+    if sign == '+' {
+        i += 1
+    } else if sign == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let base: u64 = 10
+    let count: u64 = 0
+    if token.byte(i) == '0' {
+        base = 8
+        i += 1
+        count = 1
+        if i < n && (token.byte(i) == 'x' || token.byte(i) == 'X') {
+            if i + 1 < n && hex_nibble(token.byte(i + 1)) is .Some(_) {
+                base = 16
+                i += 1
+                count = 0
+            }
+        }
+    }
+    let val: u64 = 0
+    while i < n {
+        let b = token.byte(i)
+        let digit_opt: Option<u64> = if base == 16 {
+            match hex_nibble(b) {
+                .Some(v) => .Some(v.to_u64()),
+                .None => .None,
+            }
+        } else if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if d < base {
+                .Some(d)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let .Some(d) = digit_opt else {
+            break
+        }
+        if val > (std.u64.MAX - d) / base {
+            return .None
+        }
+        val = val * base + d
+        count += 1
+        i += 1
+    }
+    if count == 0 {
+        return .None
+    }
+    if neg && val != 0 {
+        val = (~val) + 1
+    }
+    .Some(val)
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn display_name_for_kind(kind: str) -> str {
+    if kind == "tailscale" { "Tailscale" }
+    else if kind == "zerotier" { "ZeroTier" }
+    else if kind == "mullvad" { "Mullvad" }
+    else if kind == "proton" { "Proton VPN" }
+    else if kind == "nordvpn" { "NordVPN" }
+    else if kind == "expressvpn" { "ExpressVPN" }
+    else if kind == "surfshark" { "Surfshark" }
+    else if kind == "pia" { "Private Internet Access" }
+    else if kind == "viscosity" { "Viscosity" }
+    else if kind == "anyconnect" { "Cisco AnyConnect" }
+    else if kind == "globalprotect" { "GlobalProtect" }
+    else if kind == "fortinet" { "Fortinet VPN" }
+    else if kind == "pulse" { "Pulse Secure" }
+    else if kind == "wireguard" { "WireGuard" }
+    else if kind == "tun/tap" { "OpenVPN" }
+    else if kind == "utun" { "VPN Tunnel" }
+    else if kind == "tunnel" { "VPN Tunnel" }
+    else if kind == "ppp" { "PPP" }
+    else if kind == "ipsec" { "IPsec" }
+    else { kind.clone() }
+}
+
+priv fn classify(kind: str) -> Classified {
+    Classified { kind: kind.clone(), display_name: display_name_for_kind(kind) }
+}
+
+/// `std.text.contains` for names this short, where setting up its search takes longer than this.
+priv fn has(name: str, part: str) -> bool {
+    let start: u64 = 0
+    while start + part.len() <= name.len() {
+        let same: u64 = 0
+        while same < part.len() && name.byte(start + same) == part.byte(same) { same += 1 }
+        if same == part.len() { return true }
+        start += 1
+    }
+    false
+}
+
+priv fn classify_interface(name: str) -> Option<Classified> {
+    let lower = lower_ascii(name)
+    if has(lower, "tailscale") {
+        return .Some(classify("tailscale"))
+    }
+    if has(lower, "zerotier") || std.text.starts_with(lower, "zt") {
+        return .Some(classify("zerotier"))
+    }
+    if has(lower, "mullvad") {
+        return .Some(classify("mullvad"))
+    }
+    if has(lower, "protonvpn") || has(lower, "proton vpn") {
+        return .Some(classify("proton"))
+    }
+    if has(lower, "nordvpn") || has(lower, "nordlynx") {
+        return .Some(classify("nordvpn"))
+    }
+    if has(lower, "expressvpn") {
+        return .Some(classify("expressvpn"))
+    }
+    if has(lower, "surfshark") {
+        return .Some(classify("surfshark"))
+    }
+    if has(lower, "pia") || has(lower, "private internet access") {
+        return .Some(classify("pia"))
+    }
+    if has(lower, "viscosity") {
+        return .Some(classify("viscosity"))
+    }
+    if has(lower, "anyconnect") {
+        return .Some(classify("anyconnect"))
+    }
+    if has(lower, "globalprotect") || has(lower, "palo alto") {
+        return .Some(classify("globalprotect"))
+    }
+    if has(lower, "fortinet") || has(lower, "forticlient") {
+        return .Some(classify("fortinet"))
+    }
+    if has(lower, "pulse") {
+        return .Some(classify("pulse"))
+    }
+    if has(lower, "wireguard") || std.text.starts_with(lower, "wg") {
+        return .Some(classify("wireguard"))
+    }
+    if has(lower, "openvpn") || has(lower, "tun") || has(lower, "tap") || std.text.starts_with(lower, "tun") || std.text.starts_with(lower, "tap") {
+        return .Some(classify("tun/tap"))
+    }
+    if has(lower, "utun") || std.text.starts_with(lower, "utun") {
+        return .Some(classify("utun"))
+    }
+    if has(lower, "ppp") || has(lower, "pptp") || has(lower, "l2tp") || std.text.starts_with(lower, "ppp") {
+        return .Some(classify("ppp"))
+    }
+    if has(lower, "ipsec") || has(lower, "strongswan") || has(lower, "ikev2") {
+        return .Some(classify("ipsec"))
+    }
+    .None
+}
+
+/// `ioctl(SIOCGIFFLAGS)`: the interface's flags without opening a file.
+priv fn ask_interface_flags(name: str) -> Option<u64> needs { std.os.Libc } {
+    if name.len() > 15 { return .None }
+    let raw = std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, 0) catch { std.os.Errno { .. } => return .None }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    // struct ifreq: the name in 16 bytes, then the 16-bit flags.
+    let request = std.os.SockValue { bytes: [0; 128] }
+    for i in 0..name.len() { request.bytes[i] = name.byte(i) }
+    let _ = std.os.Libc.ioctl(raw, 0x8913, mut request) catch { std.os.Errno { .. } => return .None }
+    .Some((request.load_u32_le(16) & 0xffff).to_u64())
+}
+
+priv fn read_interface_flags(name: str) -> u64 needs { std.os.Libc } {
+    if ask_interface_flags(name) is .Some(flags) { return flags }
+    let buf: [u8; 32] = [0; 32]
+    let (ok, len) = drac.probe.os.read_line_trimmed("/sys/class/net/${name}/flags", mut buf)
+    if !ok { return 0 }
+    let text = std.text.from_utf8_slice(buf[0..len]) catch { std.Malformed { .. } => return 0 }
+    parse_base0(text) ?? 0
+}
+
+/// The machine's interfaces, in the kernel's order.
+priv fn interface_names() -> Vec<str> needs { std.os.Libc } {
+    let fd = std.os.open("/sys/class/net", std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory(), 0) catch {
+        std.os.Errno { .. } => return []
+    }
+    defer std.os.close_quiet(move fd)
+    drac.probe.os.names_in(fd.borrow().raw_fd())
+}
+
+priv fn collect_interfaces() -> Vec<VpnInterface> needs { std.os.Libc, drac.libc.Sys } {
+    let out = Vec.new<VpnInterface>()
+    if std.os.target() is .Windows {
+        let adapters: Vec<drac.native.Iface> = try { drac.native.adapters()? } catch { drac.Error { .. } => [] }
+        for adapter in adapters {
+            let name = drac.native.text_of(adapter.name)
+            let description = drac.native.text_of(adapter.description)
+            let classified: Option<Classified> = if adapter.kind == drac.native.IFACE_TUNNEL {
+                .Some(classify("tunnel"))
+            } else if adapter.kind == drac.native.IFACE_PPP {
+                .Some(classify("ppp"))
+            } else {
+                classify_interface("$name $description")
+            }
+            if classified is .Some(c) {
+                // Windows' own "WAN Miniport" adapters are also tunnels, but don't carry traffic.
+                if drac.libc.Sys.native_has_ip(adapter.index) == 0 { continue }
+                out.push(VpnInterface {
+                    name: if description.is_empty() { name } else { description },
+                    kind: c.kind,
+                    display_name: c.display_name,
+                    active: adapter.is_up != 0,
+                })
+            }
+        }
+        return out
+    }
+    if std.os.target() is .MacOs {
+        let interfaces: Vec<drac.NetInterface> = try { drac.probe.net.interfaces()? } catch { drac.Error { .. } => [] }
+        for iface in interfaces {
+            if iface.is_loopback { continue }
+            if classify_interface(iface.name) is .Some(c) {
+                out.push(VpnInterface {
+                    name: iface.name.clone(),
+                    kind: c.kind,
+                    display_name: c.display_name,
+                    active: iface.is_up,
+                })
+            }
+        }
+        return out
+    }
+    let names = interface_names()
+    for name in move names {
+        if classify_interface(name) is .Some(c) {
+            let flags = read_interface_flags(name)
+            if (flags & 8) != 0 {
+                continue
+            }
+            out.push(VpnInterface {
+                name: name,
+                kind: c.kind,
+                display_name: c.display_name,
+                active: (flags & 1) != 0,
+            })
+        }
+    }
+    out
+}
+
+priv const ICON: str = " 󰖂  "
+
+pub struct Plugin {
+    enabled: bool = true
+    ready: bool = false
+    fields: Vec<drac.FieldEntry> = []
+    value: Option<str> = .None
+    error: Option<str> = .None
+    /// What `begin_collect` found.
+    found: Option<Vec<VpnInterface>> = .None
+}
+
+pub fn Plugin.create() -> Plugin { Plugin {} }
+pub fn Plugin.set_config(mut p: Plugin, toml: str) fails { drac.Error } { p.enabled = drac.plugin.enabled(toml) }
+pub fn Plugin.initialize(mut p: Plugin, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) fails { drac.Error } { p.ready = true }
+
+pub fn Plugin.shutdown(mut p: Plugin) { p.ready = false }
+pub fn Plugin.is_ready(p: Plugin) -> bool { p.ready }
+pub fn Plugin.is_enabled(p: Plugin) -> bool { p.enabled }
+pub fn Plugin.provider_id(p: Plugin) -> str { "vpn_info" }
+pub fn Plugin.display_icon(p: Plugin) -> str { ICON }
+pub fn Plugin.display_label(p: Plugin) -> str { "VPN" }
+pub fn Plugin.last_error(p: Plugin) -> Option<str> { p.error.clone() }
+pub fn Plugin.fields(p: Plugin) -> Vec<drac.FieldEntry> { p.fields.clone() }
+
+pub fn Plugin.display_value(p: Plugin) -> str fails { drac.Error } {
+    if p.value is .Some(text) { return text.clone() }
+    fail drac.Error.new(.NotFound, p.error.clone() ?? "No active VPN interface found")
+}
+
+/// Collects before the core readouts, while other plugins wait for their answers.
+pub fn Plugin.begin_collect(mut p: Plugin) needs { std.os.Libc, drac.libc.Sys } {
+    p.found = .Some(collect_interfaces())
+}
+
+pub fn Plugin.collect_data(mut p: Plugin, mut cache: drac.cache.Cache) needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    let interfaces = std.Option.take(mut p.found) ?? collect_interfaces()
+    let active = false
+    let primary_name: Option<str> = Option.None
+    let primary_display: Option<str> = Option.None
+    for iface in interfaces {
+        if iface.active {
+            active = true
+            if primary_name.is_none() {
+                primary_name = Option.Some(iface.name.clone())
+                primary_display = Option.Some(iface.display_name.clone())
+            }
+        }
+    }
+    let entries = Vec.with_capacity(interfaces.len())
+    for iface in interfaces {
+        let is_primary = false
+        if primary_name is .Some(p) {
+            if iface.name == p {
+                is_primary = true
+            }
+        }
+        let obj = Vec.with_capacity(4)
+        obj.push(drac.FieldEntry { key: "active", value: .Bool(iface.active) })
+        obj.push(drac.FieldEntry { key: "display_name", value: .Text(iface.display_name.clone()) })
+        obj.push(drac.FieldEntry { key: "kind", value: .Text(iface.kind.clone()) })
+        obj.push(drac.FieldEntry { key: "primary", value: .Bool(is_primary) })
+        entries.push(drac.FieldEntry { key: iface.name.clone(), value: .Object(obj) })
+    }
+    entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    let fields = Vec.with_capacity(2)
+    fields.push(drac.FieldEntry { key: "active", value: .Bool(active) })
+    fields.push(drac.FieldEntry { key: "interfaces", value: .Object(entries) })
+    p.fields = fields
+    if active {
+        p.value = primary_display
+        p.error = .None
+    } else {
+        p.value = .None
+        p.error = .Some("No active VPN interface found")
+    }
+}

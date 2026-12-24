@@ -1,0 +1,10 @@
+Package {
+    name: "mcp_server"
+    version: "0.1.0"
+    src: "."
+    entry: "mcp_server.main"
+    deps: [
+        Dep { name: "drac", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    ffi: Ffi {}
+}

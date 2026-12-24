@@ -1,0 +1,1070 @@
+/// The default output: a greeting, a palette and grouped rows in a box beside the logo.
+namespace draconis.ui.layout
+
+// Borders and the trailing gutter consume three columns beyond the content.
+priv const BOX_CHROME_WIDTH: u64 = 3
+// Columns between the logo and the box when they are drawn side by side.
+priv const LOGO_GUTTER_WIDTH: u64 = 2
+// A row needs at least this much room for its value before the box is
+// considered too cramped to be worth drawing.
+priv const MIN_VALUE_WIDTH: u64 = 8
+
+priv const CIRCLE_COUNT: u64 = 16
+priv const CIRCLE_WIDTH: u64 = 1
+
+// NERD icons, as the C++ build uses them on 64-bit Linux.
+priv const ICON_CALENDAR: str = " \u{f073}  "
+priv const ICON_DESKTOP_ENVIRONMENT: str = " \u{f01c4}  "
+priv const ICON_DISK: str = " \u{f02ca}  "
+priv const ICON_HOST: str = " \u{f0322}  "
+priv const ICON_KERNEL: str = " \u{f21e}  "
+priv const ICON_MEMORY: str = " \u{ee9c}  "
+priv const ICON_CPU: str = " \u{f0ee0}  "
+priv const ICON_GPU: str = " \u{f2db}  "
+priv const ICON_UPTIME: str = " \u{f017}  "
+priv const ICON_OS: str = if std.os.windows() { " \u{e62a}  " } else if std.os.macos() { " \u{f302}  " } else { " \u{f033d}  " }
+priv const ICON_PACKAGE: str = " \u{f03d6}  "
+priv const ICON_PALETTE: str = " \u{f1fb}  "
+priv const ICON_SHELL: str = " \u{e795}  "
+priv const ICON_USER: str = " \u{f007}  "
+priv const ICON_WINDOW_MANAGER: str = " \u{eb7f}  "
+
+priv struct RowInfo {
+    icon: str
+    label: str
+    value: str
+    color: drac.Color
+    auto_wrap: bool
+}
+
+priv struct UiGroup {
+    rows: Vec<RowInfo>
+    icon_widths: Vec<u64>
+    label_widths: Vec<u64>
+    value_widths: Vec<u64>
+    max_label_width: u64
+    max_icon_width: u64
+}
+
+priv const SPACES: str = "                                                                "
+priv const BORDER: str = "────────────────────────────────────────────────────────────────"
+
+priv fn push_spaces(mut out: str, n: u64) {
+    let left = n
+    let unit = SPACES.len()
+    while left > 0 {
+        let chunk = if left > unit { unit } else { left }
+        std.text.push(mut out, SPACES[0..chunk])
+        left -= chunk
+    }
+}
+
+priv fn color_code(c: drac.Color) -> str {
+    match c {
+        .Black => "\x1b[38;5;0m",
+        .Red => "\x1b[38;5;1m",
+        .Green => "\x1b[38;5;2m",
+        .Yellow => "\x1b[38;5;3m",
+        .Blue => "\x1b[38;5;4m",
+        .Magenta => "\x1b[38;5;5m",
+        .Cyan => "\x1b[38;5;6m",
+        .White => "",
+        .Gray => "\x1b[38;5;8m",
+        .BrightRed => "\x1b[38;5;9m",
+        .BrightGreen => "\x1b[38;5;10m",
+        .BrightYellow => "\x1b[38;5;11m",
+        .BrightBlue => "\x1b[38;5;12m",
+        .BrightMagenta => "\x1b[38;5;13m",
+        .BrightCyan => "\x1b[38;5;14m",
+        .BrightWhite => "\x1b[38;5;15m",
+    }
+}
+
+/// `Stylize(s, { color })`: White is unstyled, everything else is wrapped and reset.
+priv fn push_styled(mut out: str, s: str, color: drac.Color) {
+    if color == .White {
+        std.text.push(mut out, s)
+        return
+    }
+    std.text.push(mut out, color_code(color))
+    std.text.push(mut out, s)
+    std.text.push(mut out, "\x1b[0m")
+}
+
+priv fn push_fitted_styled(mut out: str, s: str, s_width: u64, max_width: u64, color: drac.Color) {
+    if s_width <= max_width {
+        push_styled(mut out, s, color)
+    } else {
+        let cut = draconis.ui.text.truncate(s, max_width)
+        push_styled(mut out, cut, color)
+    }
+}
+
+priv const CIRCLES: [str; 16] = [
+    "\x1b[38;5;0m◯\x1b[0m", "\x1b[38;5;1m◯\x1b[0m", "\x1b[38;5;2m◯\x1b[0m", "\x1b[38;5;3m◯\x1b[0m",
+    "\x1b[38;5;4m◯\x1b[0m", "\x1b[38;5;5m◯\x1b[0m", "\x1b[38;5;6m◯\x1b[0m", "\x1b[38;5;7m◯\x1b[0m",
+    "\x1b[38;5;8m◯\x1b[0m", "\x1b[38;5;9m◯\x1b[0m", "\x1b[38;5;10m◯\x1b[0m", "\x1b[38;5;11m◯\x1b[0m",
+    "\x1b[38;5;12m◯\x1b[0m", "\x1b[38;5;13m◯\x1b[0m", "\x1b[38;5;14m◯\x1b[0m", "\x1b[38;5;15m◯\x1b[0m",
+]
+
+priv fn push_circle(mut out: str, idx: u64) {
+    std.text.push(mut out, CIRCLES[idx])
+}
+
+priv fn fitting_circle_count(available_width: u64) -> u64 {
+    if available_width < CIRCLE_WIDTH {
+        return 0
+    }
+    let n = available_width / CIRCLE_WIDTH
+    if n > CIRCLE_COUNT {
+        n = CIRCLE_COUNT
+    }
+    n
+}
+
+priv fn circle_index(index: u64, num: u64) -> u64 {
+    if num >= CIRCLE_COUNT {
+        return index
+    }
+    if num == 1 {
+        return 0
+    }
+    let span = CIRCLE_COUNT - 1
+    ((index * span) + ((num - 1) / 2)) / (num - 1)
+}
+
+/// Appends the evenly sampled palette and returns its visual width.
+priv fn append_distributed_circles(mut out: str, available_width: u64) -> u64 {
+    if available_width == 0 {
+        return 0
+    }
+    let num = fitting_circle_count(available_width)
+    if num == 0 {
+        return 0
+    }
+    let total_circles_width = num * CIRCLE_WIDTH
+    let total_min_spacing: u64 = if available_width >= total_circles_width + (num - 1) { num - 1 } else { 0 }
+    let required_width = total_circles_width + total_min_spacing
+    let effective_width = if available_width > required_width { available_width } else { required_width }
+
+    if num == 1 {
+        let padding = effective_width / 2
+        push_spaces(mut out, padding)
+        push_circle(mut out, 0)
+        return padding + CIRCLE_WIDTH
+    }
+
+    let gaps = num - 1
+    let total_spacing = effective_width - total_circles_width
+    let i: u64 = 0
+    while i < num {
+        if i > 0 {
+            let spaces = (i * total_spacing) / gaps - ((i - 1) * total_spacing) / gaps
+            push_spaces(mut out, spaces)
+        }
+        push_circle(mut out, circle_index(i, num))
+        i += 1
+    }
+    effective_width
+}
+
+/// The icon of the distro with this `os-release` id, when there is one.
+priv fn distro_icon_for(distro: str) -> Option<str> {
+    if distro.contains("arch") { return .Some(" \u{f303}  ") }
+    if distro.contains("nixos") { return .Some(" \u{f313}  ") }
+    if distro == "pop" || distro.contains("popos") { return .Some(" \u{f32a}  ") }
+    if distro.contains("zorin") { return .Some(" \u{f32f}  ") }
+    if distro.contains("debian") { return .Some(" \u{f306}  ") }
+    if distro.contains("fedora") { return .Some(" \u{f30a}  ") }
+    if distro.contains("gentoo") { return .Some(" \u{f30d}  ") }
+    if distro.contains("ubuntu") { return .Some(" \u{f31b}  ") }
+    if distro.contains("alpine") { return .Some(" \u{f300}  ") }
+    if distro.contains("manjaro") { return .Some(" \u{f312}  ") }
+    if distro.contains("linuxmint") { return .Some(" \u{f30e}  ") }
+    if distro == "void" || distro.contains("voidlinux") { return .Some(" \u{f32e}  ") }
+    .None
+}
+
+priv fn layout_row(key: str) -> draconis.config.LayoutRow {
+    draconis.config.LayoutRow {
+        key: key.clone(),
+        label: .None,
+        icon: .None,
+        color: .White,
+        auto_wrap: false,
+    }
+}
+
+priv fn default_layout(info: draconis.info.SystemInfo) -> Vec<draconis.config.LayoutGroup> {
+    let layout: Vec<draconis.config.LayoutGroup> = []
+
+    let intro_rows: Vec<draconis.config.LayoutRow> = []
+    intro_rows.push(layout_row("date"))
+    for r in info.readings {
+        let key = std.text.with_capacity(7 + r.id.len())
+        std.text.push(mut key, "plugin.")
+        std.text.push(mut key, r.id)
+        intro_rows.push(layout_row(key))
+    }
+    layout.push(draconis.config.LayoutGroup { name: "intro", rows: intro_rows })
+
+    let system_rows: Vec<draconis.config.LayoutRow> = []
+    system_rows.push(layout_row("host"))
+    system_rows.push(layout_row("os"))
+    system_rows.push(layout_row("kernel"))
+    layout.push(draconis.config.LayoutGroup { name: "system", rows: system_rows })
+
+    let hardware_rows: Vec<draconis.config.LayoutRow> = []
+    hardware_rows.push(layout_row("ram"))
+    hardware_rows.push(layout_row("disk"))
+    hardware_rows.push(layout_row("cpu"))
+    hardware_rows.push(layout_row("gpu"))
+    hardware_rows.push(layout_row("uptime"))
+    layout.push(draconis.config.LayoutGroup { name: "hardware", rows: hardware_rows })
+
+    let software_rows: Vec<draconis.config.LayoutRow> = []
+    software_rows.push(layout_row("shell"))
+    software_rows.push(layout_row("packages"))
+    layout.push(draconis.config.LayoutGroup { name: "software", rows: software_rows })
+
+    let env_rows: Vec<draconis.config.LayoutRow> = []
+    env_rows.push(layout_row("de"))
+    env_rows.push(layout_row("wm"))
+    layout.push(draconis.config.LayoutGroup { name: "environment", rows: env_rows })
+
+    layout
+}
+
+priv fn apply_overrides(move row: RowInfo, lr: draconis.config.LayoutRow) -> RowInfo {
+    match lr.icon {
+        .Some(ic) => { row.icon = ic.clone() },
+        .None => {},
+    }
+    match lr.label {
+        .Some(lb) => { row.label = lb.clone() },
+        .None => {},
+    }
+    row.color = lr.color
+    row.auto_wrap = lr.auto_wrap
+    row
+}
+
+priv struct PluginKey {
+    id: str
+    field: Option<str>
+}
+
+priv fn parse_plugin_key(key: str) -> Option<PluginKey> {
+    if !key.starts_with("plugin.") {
+        return .None
+    }
+    let n = key.len()
+    if n <= 7 {
+        return .None
+    }
+    let dot = std.text.find_byte_in(key, 7, n, '.')
+    if dot < n {
+        return .Some(PluginKey {
+            id: key[7..dot].clone(),
+            field: .Some(key[dot + 1..n].clone()),
+        })
+    }
+    .Some(PluginKey { id: key[7..n].clone(), field: .None })
+}
+
+priv fn find_reading(info: draconis.info.SystemInfo, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < info.readings.len() {
+        if info.readings[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn reading_field_value(info: draconis.info.SystemInfo, ri: u64, field_name: str) -> Option<str> {
+    match info.readings[ri].fields {
+        .Some(fields) => {
+            let j: u64 = 0
+            while j < fields.len() {
+                if fields[j].key == field_name {
+                    return .Some(drac.fmt.field(fields[j].value))
+                }
+                j += 1
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn build_plugin_row(lr: draconis.config.LayoutRow, info: draconis.info.SystemInfo) -> Option<RowInfo> {
+    let .Some(pk) = parse_plugin_key(lr.key) else { return .None }
+    let .Some(ri) = find_reading(info, pk.id) else { return .None }
+
+    let icon: str = ICON_PALETTE.clone()
+    let label: str = pk.id.clone()
+    let value: str = ""
+
+    match pk.field {
+        .Some(field_name) => {
+            let .Some(field_value) = reading_field_value(info, ri, field_name) else { return .None }
+            let r = info.readings[ri]
+            if r.icon.len() > 0 {
+                icon = r.icon.clone()
+            } else {
+                icon = ICON_PALETTE.clone()
+            }
+            if r.label.len() > 0 {
+                label = "${r.label} ${field_name}"
+            } else {
+                label = field_name.clone()
+            }
+            value = field_value
+        },
+        .None => {
+            let r = info.readings[ri]
+            if r.icon.len() > 0 {
+                icon = r.icon.clone()
+            } else {
+                icon = ICON_PALETTE.clone()
+            }
+            if r.label.len() > 0 {
+                label = r.label.clone()
+            } else {
+                label = pk.id.clone()
+            }
+            match r.value {
+                .Some(v) => { value = v.clone() },
+                .None => { return .None },
+            }
+        },
+    }
+
+    let row = RowInfo { icon, label, value, color: lr.color, auto_wrap: lr.auto_wrap }
+    .Some(apply_overrides(move row, lr))
+}
+
+priv fn build_row(
+    lr: draconis.config.LayoutRow,
+    info: draconis.info.SystemInfo,
+    l: drac.locale.Locale,
+    distro_icon: Option<str>,
+) -> Option<RowInfo> {
+    if lr.key.starts_with("plugin.") && lr.key.len() > 7 {
+        return build_plugin_row(lr, info)
+    }
+
+    if std.text.eq_ignore_ascii_case(lr.key, "date") {
+        match info.date {
+            .Value(v) => {
+                let row = RowInfo { icon: ICON_CALENDAR.clone(), label: l.text("date"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "host") {
+        match info.host {
+            .Value(v) => {
+                if v.len() == 0 { return .None }
+                let row = RowInfo { icon: ICON_HOST.clone(), label: l.text("host"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "os") {
+        match info.os {
+            .Value(os) => {
+                let icon = match distro_icon {
+                    .Some(di) => di.clone(),
+                    .None => ICON_OS.clone(),
+                }
+                let value = os.full_name()
+                let row = RowInfo { icon, label: l.text("os"), value, color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "kernel") {
+        match info.kernel {
+            .Value(v) => {
+                let row = RowInfo { icon: ICON_KERNEL.clone(), label: l.text("kernel"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "ram") {
+        match info.memory {
+            .Value(mem) => {
+                let used = drac.fmt.gib(mem.used)
+                let total = drac.fmt.gib(mem.total)
+                let value = std.text.with_capacity(used.len() + 1 + total.len())
+                std.text.push(mut value, used)
+                std.text.push(mut value, "/")
+                std.text.push(mut value, total)
+                let row = RowInfo { icon: ICON_MEMORY.clone(), label: l.text("ram"), value, color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "disk") {
+        match info.disk {
+            .Value(d) => {
+                let used = drac.fmt.gib(d.used)
+                let total = drac.fmt.gib(d.total)
+                let value = std.text.with_capacity(used.len() + 1 + total.len())
+                std.text.push(mut value, used)
+                std.text.push(mut value, "/")
+                std.text.push(mut value, total)
+                let row = RowInfo { icon: ICON_DISK.clone(), label: l.text("disk"), value, color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "cpu") {
+        match info.cpu {
+            .Value(v) => {
+                let row = RowInfo { icon: ICON_CPU.clone(), label: l.text("cpu"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "gpu") {
+        match info.gpu {
+            .Value(v) => {
+                let row = RowInfo { icon: ICON_GPU.clone(), label: l.text("gpu"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "uptime") {
+        match info.uptime {
+            .Value(secs) => {
+                let row = RowInfo { icon: ICON_UPTIME.clone(), label: l.text("uptime"), value: drac.fmt.duration(secs), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "shell") {
+        match info.shell {
+            .Value(v) => {
+                let row = RowInfo { icon: ICON_SHELL.clone(), label: l.text("shell"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "packages") || std.text.eq_ignore_ascii_case(lr.key, "package") {
+        match info.packages {
+            .Value(count) => {
+                if count == 0 { return .None }
+                let value = std.text.with_capacity(20)
+                std.text.push_u64(mut value, count)
+                let row = RowInfo { icon: ICON_PACKAGE.clone(), label: l.text("packages"), value, color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "de") {
+        match info.desktop {
+            .Value(v) => {
+                match info.window_manager {
+                    .Value(w) => {
+                        if v == w { return .None }
+                    },
+                    _ => {},
+                }
+                let row = RowInfo { icon: ICON_DESKTOP_ENVIRONMENT.clone(), label: l.text("de"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lr.key, "wm") {
+        match info.window_manager {
+            .Value(v) => {
+                let row = RowInfo { icon: ICON_WINDOW_MANAGER.clone(), label: l.text("wm"), value: v.clone(), color: .White, auto_wrap: false }
+                return .Some(apply_overrides(move row, lr))
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn process_group(mut g: UiGroup) -> u64 {
+    if g.rows.is_empty() {
+        return 0
+    }
+    let group_max_width: u64 = 0
+    let i: u64 = 0
+    while i < g.rows.len() {
+        let label_width = draconis.ui.text.width(g.rows[i].label)
+        if label_width > g.max_label_width {
+            g.max_label_width = label_width
+        }
+        let icon_w = draconis.ui.text.width(g.rows[i].icon)
+        let value_w = draconis.ui.text.width(g.rows[i].value)
+        if icon_w > g.max_icon_width {
+            g.max_icon_width = icon_w
+        }
+        g.icon_widths.push(icon_w)
+        g.label_widths.push(label_width)
+        g.value_widths.push(value_w)
+        if !g.rows[i].auto_wrap {
+            let row_w = icon_w + value_w
+            if row_w > group_max_width {
+                group_max_width = row_w
+            }
+        }
+        i += 1
+    }
+    group_max_width + g.max_label_width + 1
+}
+
+priv fn group_min_content_width(g: UiGroup) -> u64 {
+    if g.rows.is_empty() {
+        return 0
+    }
+    g.max_icon_width + g.max_label_width + 1 + MIN_VALUE_WIDTH
+}
+
+priv fn build_groups(
+    mut groups: Vec<UiGroup>,
+    layout_groups: [draconis.config.LayoutGroup],
+    info: draconis.info.SystemInfo,
+    l: drac.locale.Locale,
+    distro_icon: Option<str>,
+) -> (u64, u64) {
+    let natural_content_width: u64 = 0
+    let min_content_width: u64 = 0
+
+    let gi: u64 = 0
+    while gi < layout_groups.len() {
+        let rows: Vec<RowInfo> = Vec.with_capacity(layout_groups[gi].rows.len())
+        let ri: u64 = 0
+        while ri < layout_groups[gi].rows.len() {
+            if build_row(layout_groups[gi].rows[ri], info, l, distro_icon) is .Some(row) {
+                rows.push(row)
+            }
+            ri += 1
+        }
+        let g = UiGroup {
+            rows: rows,
+            icon_widths: Vec.with_capacity(layout_groups[gi].rows.len()),
+            label_widths: Vec.with_capacity(layout_groups[gi].rows.len()),
+            value_widths: Vec.with_capacity(layout_groups[gi].rows.len()),
+            max_label_width: 0,
+            max_icon_width: 0,
+        }
+        if !g.rows.is_empty() {
+            let gmax = process_group(mut g)
+            let gmin = group_min_content_width(g)
+            if gmax > natural_content_width {
+                natural_content_width = gmax
+            }
+            if gmin > min_content_width {
+                min_content_width = gmin
+            }
+        }
+        groups.push(g)
+        gi += 1
+    }
+
+    (natural_content_width, min_content_width)
+}
+
+priv fn render_group(mut out: str, g: UiGroup, max_content_width: u64, h_border: str, has_rendered: bool) -> bool {
+    if g.rows.is_empty() {
+        return has_rendered
+    }
+    if has_rendered {
+        std.text.push(mut out, "├")
+        std.text.push(mut out, h_border)
+        std.text.push(mut out, "┤\n")
+    }
+
+    let i: u64 = 0
+    while i < g.rows.len() {
+        let left_width = g.icon_widths[i] + g.max_label_width
+        let overflows = left_width + 1 + g.value_widths[i] > max_content_width
+
+        if g.rows[i].auto_wrap || overflows {
+            let available_width: u64 = if max_content_width > left_width + 1 { max_content_width - left_width - 1 } else { 1 }
+            let wrapped = draconis.ui.text.wrap(g.rows[i].value, available_width)
+            if !wrapped.is_empty() {
+                let first_line_width = draconis.ui.text.width(wrapped[0])
+                let first_padding: u64 = if max_content_width >= left_width + first_line_width + 1 {
+                    max_content_width - (left_width + first_line_width)
+                } else {
+                    1
+                }
+                std.text.push(mut out, "│")
+                push_styled(mut out, g.rows[i].icon, .Cyan)
+                push_styled(mut out, g.rows[i].label, .Yellow)
+                push_spaces(mut out, g.max_label_width - g.label_widths[i])
+                push_spaces(mut out, first_padding)
+                push_styled(mut out, wrapped[0], g.rows[i].color)
+                std.text.push(mut out, " │\n")
+
+                let j: u64 = 1
+                while j < wrapped.len() {
+                    let line_width = draconis.ui.text.width(wrapped[j])
+                    let line_padding: u64 = if max_content_width > line_width { max_content_width - line_width } else { 0 }
+                    std.text.push(mut out, "│")
+                    push_spaces(mut out, line_padding)
+                    push_styled(mut out, wrapped[j], g.rows[i].color)
+                    std.text.push(mut out, " │\n")
+                    j += 1
+                }
+            }
+        } else {
+            let right_width = g.value_widths[i]
+            let padding: u64 = if max_content_width >= left_width + right_width {
+                max_content_width - (left_width + right_width)
+            } else {
+                0
+            }
+            std.text.push(mut out, "│")
+            push_styled(mut out, g.rows[i].icon, .Cyan)
+            push_styled(mut out, g.rows[i].label, .Yellow)
+            push_spaces(mut out, g.max_label_width - g.label_widths[i])
+            push_spaces(mut out, padding)
+            push_styled(mut out, g.rows[i].value, g.rows[i].color)
+            std.text.push(mut out, " │\n")
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn render_box(
+    groups: [UiGroup],
+    greeting: str,
+    greeting_width: u64,
+    palette_icon: str,
+    palette_icon_width: u64,
+    max_content_width: u64,
+) -> str {
+    let estimated_lines: u64 = 4
+    let gi: u64 = 0
+    while gi < groups.len() {
+        if !groups[gi].rows.is_empty() {
+            estimated_lines += groups[gi].rows.len() + 1
+        }
+        gi += 1
+    }
+
+    let out = std.text.with_capacity(estimated_lines * (max_content_width + 48))
+
+    let inner_width = max_content_width + 1
+    let h_border = std.text.with_capacity(inner_width * 3)
+    let border_unit = BORDER.len() / 3
+    let border_left = inner_width
+    while border_left > 0 {
+        let chunk = if border_left > border_unit { border_unit } else { border_left }
+        std.text.push(mut h_border, BORDER[0..chunk * 3])
+        border_left -= chunk
+    }
+
+    // Top border and greeting
+    std.text.push(mut out, "╭")
+    std.text.push(mut out, h_border)
+    std.text.push(mut out, "╮\n")
+
+    std.text.push(mut out, "│")
+    if greeting_width <= max_content_width {
+        push_styled(mut out, greeting, .Cyan)
+        push_spaces(mut out, max_content_width - greeting_width)
+    } else {
+        let cut = draconis.ui.text.truncate(greeting, max_content_width)
+        let cut_width = draconis.ui.text.width(cut)
+        push_styled(mut out, cut, .Cyan)
+        let padding: u64 = if max_content_width >= cut_width { max_content_width - cut_width } else { 0 }
+        push_spaces(mut out, padding)
+    }
+    std.text.push(mut out, " │\n")
+
+    // Palette line
+    std.text.push(mut out, "├")
+    std.text.push(mut out, h_border)
+    std.text.push(mut out, "┤\n")
+
+    std.text.push(mut out, "│")
+    let fitted_palette_width: u64 = 0
+    if palette_icon_width <= max_content_width {
+        push_styled(mut out, palette_icon, .Cyan)
+        fitted_palette_width = palette_icon_width
+    } else {
+        let cut = draconis.ui.text.truncate(palette_icon, max_content_width)
+        fitted_palette_width = draconis.ui.text.width(cut)
+        push_styled(mut out, cut, .Cyan)
+    }
+    let available_width = max_content_width - fitted_palette_width
+    let circles_width = append_distributed_circles(mut out, available_width)
+    let palette_left_width = fitted_palette_width + circles_width
+    let palette_padding: u64 = if max_content_width >= palette_left_width { max_content_width - palette_left_width } else { 0 }
+    push_spaces(mut out, palette_padding)
+    std.text.push(mut out, " │\n")
+
+    let mut_has_rendered = true
+    gi = 0
+    while gi < groups.len() {
+        mut_has_rendered = render_group(mut out, groups[gi], max_content_width, h_border, mut_has_rendered)
+        gi += 1
+    }
+
+    std.text.push(mut out, "╰")
+    std.text.push(mut out, h_border)
+    std.text.push(mut out, "╯\n")
+
+    out
+}
+
+priv fn render_plain_group(mut out: str, g: UiGroup, width: u64, value_width: u64, value_indent: u64) {
+    let i: u64 = 0
+    while i < g.rows.len() {
+        push_fitted_styled(mut out, g.rows[i].icon, g.icon_widths[i], width, .Cyan)
+        let label_room: u64 = width - (if width < g.icon_widths[i] { width } else { g.icon_widths[i] })
+        push_fitted_styled(mut out, g.rows[i].label, g.label_widths[i], label_room, .Yellow)
+        std.text.push(mut out, "\n")
+
+        let lines = draconis.ui.text.wrap(g.rows[i].value, value_width)
+        let j: u64 = 0
+        while j < lines.len() {
+            push_spaces(mut out, value_indent)
+            push_styled(mut out, lines[j], g.rows[i].color)
+            std.text.push(mut out, "\n")
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn render_plain_list(
+    groups: [UiGroup],
+    greeting: str,
+    greeting_width: u64,
+    palette_icon: str,
+    palette_icon_width: u64,
+    width: u64,
+) -> str {
+    let value_indent: u64 = if width >= 4 { 2 } else { 0 }
+
+    let row_count: u64 = 0
+    let gi: u64 = 0
+    while gi < groups.len() {
+        row_count += groups[gi].rows.len()
+        gi += 1
+    }
+    let out = std.text.with_capacity(64 + row_count * (2 * width + 32))
+
+    push_fitted_styled(mut out, greeting, greeting_width, width, .Cyan)
+    std.text.push(mut out, "\n")
+
+    let palette_fits = palette_icon_width <= width
+    let fitted_palette_cut: str = ""
+    let fitted_palette_width: u64 = 0
+    if palette_fits {
+        fitted_palette_width = palette_icon_width
+    } else {
+        let cut = draconis.ui.text.truncate(palette_icon, width)
+        fitted_palette_width = draconis.ui.text.width(cut)
+        fitted_palette_cut = cut
+    }
+    let palette_room = width - fitted_palette_width
+    if fitting_circle_count(palette_room) > 0 {
+        if palette_fits {
+            push_styled(mut out, palette_icon, .Cyan)
+        } else {
+            push_styled(mut out, fitted_palette_cut, .Cyan)
+        }
+        let _ = append_distributed_circles(mut out, palette_room)
+        std.text.push(mut out, "\n")
+    }
+
+    let value_width = width - value_indent
+    gi = 0
+    while gi < groups.len() {
+        render_plain_group(mut out, groups[gi], width, value_width, value_indent)
+        gi += 1
+    }
+
+    out
+}
+
+priv fn count_newlines(s: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    let len = s.len()
+    while pos < len {
+        let nl = std.text.find_byte_in(s, pos, len, 10)
+        if nl >= len {
+            break
+        }
+        n += 1
+        pos = nl + 1
+    }
+    n
+}
+
+priv fn push_hello(mut out: str, template: str, name: str) {
+    match std.text.find_sub_in(template, 0, template.len(), "{0}") {
+        .Some(i) => {
+            std.text.push(mut out, template[0..i])
+            std.text.push(mut out, name)
+            std.text.push(mut out, template[i + 3..template.len()])
+        },
+        .None => std.text.push(mut out, template),
+    }
+}
+
+/// Lays everything out for `size`. `logo` is an already-built image logo; without one, and
+/// unless `no_ascii`, the distro's ASCII art is used.
+pub fn render(cfg: draconis.config.Config, info: draconis.info.SystemInfo, l: drac.locale.Locale, no_ascii: bool, logo: Option<draconis.ui.logo.Logo>, size: draconis.ui.logo.TermSize) -> str {
+    let distro_icon: Option<str> = .None
+    if std.os.target() is .Linux {
+        match info.os {
+            .Value(os) => { distro_icon = distro_icon_for(os.id) },
+            _ => {},
+        }
+    }
+
+    let groups: Vec<UiGroup> = []
+    let natural_content_width: u64 = 0
+    let min_content_width: u64 = 0
+    if cfg.layout.is_empty() {
+        let default_groups = default_layout(info)
+        let (natural, min) = build_groups(mut groups, default_groups, info, l, distro_icon)
+        natural_content_width = natural
+        min_content_width = min
+    } else {
+        let (natural, min) = build_groups(mut groups, cfg.layout, info, l, distro_icon)
+        natural_content_width = natural
+        min_content_width = min
+    }
+
+    let greeting = std.text.with_capacity(ICON_USER.len() + cfg.name.len() + 32)
+    std.text.push(mut greeting, ICON_USER)
+    let hello = l.text("hello")
+    push_hello(mut greeting, hello, cfg.name)
+    let greeting_width = draconis.ui.text.width(greeting)
+    if greeting_width > natural_content_width {
+        natural_content_width = greeting_width
+    }
+
+    // Width needed for the colour circles, including the preferred one-column spacing.
+    let palette_icon_width = draconis.ui.text.width(ICON_PALETTE)
+    let total_circles_width = CIRCLE_COUNT * CIRCLE_WIDTH
+    let total_min_spacing = (CIRCLE_COUNT - 1) * 1
+    let color_circles_width = palette_icon_width + total_circles_width + total_min_spacing
+    if color_circles_width > natural_content_width {
+        natural_content_width = color_circles_width
+    }
+
+    let palette_floor = palette_icon_width + CIRCLE_WIDTH
+    if palette_floor > min_content_width {
+        min_content_width = palette_floor
+    }
+    if min_content_width > natural_content_width {
+        min_content_width = natural_content_width
+    }
+
+    if cfg.max_width > 0 {
+        let limit = std.num.max(cfg.max_width.to_u64(), min_content_width + BOX_CHROME_WIDTH) - BOX_CHROME_WIDTH
+        natural_content_width = std.num.min(natural_content_width, limit)
+    }
+
+    let budget: u64 = match size.cols {
+        .Some(c) => c,
+        .None => 0,
+    }
+    let rows: u64 = match size.rows {
+        .Some(r) => r,
+        .None => 0,
+    }
+
+    if budget > 0 && budget < min_content_width + BOX_CHROME_WIDTH {
+        return render_plain_list(groups, greeting, greeting_width, ICON_PALETTE, palette_icon_width, budget)
+    }
+
+    let max_content_width: u64 = if budget > 0 {
+        let room = budget - BOX_CHROME_WIDTH
+        if room < natural_content_width { room } else { natural_content_width }
+    } else {
+        natural_content_width
+    }
+
+    let out = render_box(groups, greeting, greeting_width, ICON_PALETTE, palette_icon_width, max_content_width)
+    let box_width = max_content_width + BOX_CHROME_WIDTH
+    let box_line_count = count_newlines(out)
+
+    let logo_lines: Vec<str> = []
+    let logo_widths: Vec<u64> = []
+    let max_logo_w: u64 = 0
+    let logo_height_opt: u64 = 0
+    let inline_sequence: str = ""
+    let is_inline_logo = false
+
+    if !no_ascii {
+        match logo {
+            .Some(lg) => {
+                if lg.sequence.len() > 0 {
+                    is_inline_logo = true
+                    inline_sequence = lg.sequence.clone()
+                    max_logo_w = lg.width
+                    logo_height_opt = lg.height
+                } else if !lg.lines.is_empty() {
+                    let li: u64 = 0
+                    while li < lg.lines.len() {
+                        logo_lines.push(lg.lines[li].clone())
+                        li += 1
+                    }
+                }
+            },
+            .None => {},
+        }
+
+        if !is_inline_logo && logo_lines.is_empty() {
+            match info.os {
+                .Value(os) => {
+                    if os.id.len() > 0 {
+                        logo_lines = draconis.ui.ascii.art(os.id)
+                    } else if std.os.target() is .MacOs | .Windows {
+                        logo_lines = draconis.ui.ascii.art(drac.native.distro_id())
+                    } else {
+                        logo_lines = draconis.ui.ascii.art("")
+                    }
+                },
+                _ => {
+                    if std.os.target() is .MacOs | .Windows {
+                        logo_lines = draconis.ui.ascii.art(drac.native.distro_id())
+                    } else {
+                        logo_lines = draconis.ui.ascii.art("")
+                    }
+                },
+            }
+        }
+
+        if !is_inline_logo {
+            let li: u64 = 0
+            while li < logo_lines.len() {
+                let w = draconis.ui.text.width(logo_lines[li])
+                if w > max_logo_w {
+                    max_logo_w = w
+                }
+                logo_widths.push(w)
+                li += 1
+            }
+        }
+    }
+
+    if !is_inline_logo && logo_lines.is_empty() {
+        return out
+    }
+
+    // The box is sized from the terminal alone, so the logo is what gives way
+    // when the two cannot share the row.
+    let logo_rows: u64 = if is_inline_logo {
+        if logo_height_opt != 0 { logo_height_opt } else { box_line_count }
+    } else {
+        logo_lines.len()
+    }
+    let too_wide = budget > 0 && max_logo_w + LOGO_GUTTER_WIDTH + box_width > budget
+    let too_tall = rows > 0 && logo_rows > rows && box_line_count <= rows
+    if too_wide || too_tall {
+        return out
+    }
+
+    let logo_height = logo_rows
+    let empty_box = std.text.with_capacity(box_width + 8)
+    std.text.push(mut empty_box, "│")
+    push_spaces(mut empty_box, box_width - 2)
+    std.text.push(mut empty_box, "│")
+
+    if is_inline_logo {
+        let shift = max_logo_w + 2
+        let total_height = if logo_height > box_line_count { logo_height } else { box_line_count }
+        let logo_pad_top: u64 = if total_height > logo_height { (total_height - logo_height) / 2 } else { 0 }
+        let box_pad_top: u64 = if total_height > box_line_count { (total_height - box_line_count) / 2 } else { 0 }
+
+        let new_out = std.text.with_capacity(out.len() + inline_sequence.len() + total_height * (box_width + 16))
+        if inline_sequence.len() > 0 {
+            std.text.push(mut new_out, "\x1b[s")
+            if logo_pad_top > 0 {
+                std.text.push(mut new_out, "\x1b[")
+                std.text.push_u64(mut new_out, logo_pad_top)
+                std.text.push(mut new_out, "B")
+            }
+            std.text.push(mut new_out, inline_sequence)
+            if logo_pad_top > 0 {
+                std.text.push(mut new_out, "\x1b[")
+                std.text.push_u64(mut new_out, logo_pad_top)
+                std.text.push(mut new_out, "A")
+            }
+            std.text.push(mut new_out, "\x1b[u")
+        }
+
+        let cursor: u64 = 0
+        let i: u64 = 0
+        while i < total_height {
+            let is_box_line = i >= box_pad_top && i < box_pad_top + box_line_count
+            std.text.push(mut new_out, "\r\x1b[")
+            std.text.push_u64(mut new_out, shift)
+            std.text.push(mut new_out, "C")
+            if is_box_line {
+                let end = std.text.find_byte_in(out, cursor, out.len(), 10)
+                std.text.push(mut new_out, out[cursor..end])
+                cursor = end + 1
+            } else {
+                std.text.push(mut new_out, empty_box)
+            }
+            std.text.push(mut new_out, "\n")
+            i += 1
+        }
+        return new_out
+    }
+
+    // ASCII logo: centre it relative to the box height.
+    let total_height = if logo_height > box_line_count { logo_height } else { box_line_count }
+    let logo_pad_top: u64 = if total_height > logo_height { (total_height - logo_height) / 2 } else { 0 }
+    let box_pad_top: u64 = if total_height > box_line_count { (total_height - box_line_count) / 2 } else { 0 }
+
+    let new_out = std.text.with_capacity(out.len() + total_height * (max_logo_w + box_width + 16))
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < total_height {
+        if i < logo_pad_top || i >= logo_pad_top + logo_height {
+            push_spaces(mut new_out, max_logo_w)
+        } else {
+            let logo_line = logo_lines[i - logo_pad_top]
+            let logo_line_width = logo_widths[i - logo_pad_top]
+            let logo_padding: u64 = if max_logo_w > logo_line_width { max_logo_w - logo_line_width } else { 0 }
+            std.text.push(mut new_out, logo_line)
+            push_spaces(mut new_out, logo_padding)
+            std.text.push(mut new_out, "\x1b[0m")
+        }
+        std.text.push(mut new_out, "  ")
+        if i < box_pad_top || i >= box_pad_top + box_line_count {
+            std.text.push(mut new_out, empty_box)
+        } else {
+            let end = std.text.find_byte_in(out, cursor, out.len(), 10)
+            std.text.push(mut new_out, out[cursor..end])
+            cursor = end + 1
+        }
+        std.text.push(mut new_out, "\n")
+        i += 1
+    }
+    new_out
+}

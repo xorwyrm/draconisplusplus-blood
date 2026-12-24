@@ -1,0 +1,747 @@
+/// Installed package counts, one reader per package manager.
+namespace drac.packages
+
+@derive(Copy, Eq, Show)
+pub enum Manager { Cargo, Nix, Apk, Dpkg, Moss, Pacman, Rpm, Xbps, Homebrew, MacPorts, Winget, Chocolatey, Scoop }
+
+/// Every package manager this platform has.
+pub fn available() -> Vec<Manager> {
+    if std.os.target() is .MacOs {
+        [.Homebrew, .MacPorts, .Nix, .Cargo]
+    } else if std.os.target() is .Windows {
+        [.Winget, .Chocolatey, .Scoop, .Cargo]
+    } else {
+        [.Apk, .Dpkg, .Moss, .Pacman, .Rpm, .Xbps, .Nix, .Cargo]
+    }
+}
+
+/// The name a config file or the MCP server calls `m`.
+priv fn manager_name(m: Manager) -> str {
+    match m {
+        .Cargo => "cargo",
+        .Nix => "nix",
+        .Apk => "apk",
+        .Dpkg => "dpkg",
+        .Moss => "moss",
+        .Pacman => "pacman",
+        .Rpm => "rpm",
+        .Xbps => "xbps",
+        .Homebrew => "homebrew",
+        .MacPorts => "macports",
+        .Winget => "winget",
+        .Chocolatey => "chocolatey",
+        .Scoop => "scoop",
+    }
+}
+
+/// The manager a config file calls `name` (`"nix"`, `"pacman"`, ...), when this platform has it.
+pub fn Manager.from_name(name: str) -> Option<Manager> {
+    for m in available() {
+        if manager_name(m) == name { return .Some(m) }
+    }
+    .None
+}
+
+/// The same on any platform, for a config that is compiled into a program for another one.
+pub fn Manager.from_name_anywhere(name: str) -> Option<Manager> {
+    for m in ALL {
+        if manager_name(m) == name { return .Some(m) }
+    }
+    .None
+}
+
+priv const ALL: [Manager; 13] = [.Cargo, .Nix, .Apk, .Dpkg, .Moss, .Pacman, .Rpm, .Xbps, .Homebrew, .MacPorts, .Winget, .Chocolatey, .Scoop]
+
+/// The C++ logger's target for this service's records.
+priv const LOG_TARGET: str = "draconis::services::packages"
+
+/// A file changed more recently than this may change again without its timestamp moving.
+priv const SETTLED_NS: i64 = 2_000_000_000
+
+/// Identifies the current state of `paths`, so a count holds until one of them changes. `None` when
+/// that can't be relied on: the cache is off, or a file has only just changed.
+priv fn stamp_of(cache: drac.cache.Cache, paths: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if cache.ignore { return .None }
+    let now = std.sys.Clock.wall().ns
+    let out = std.text.with_capacity(paths.len() * 56)
+    for path in paths {
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+            .Ok(st) => {
+                if now - st.changed.ns < SETTLED_NS { return .None }
+                std.text.push_u64(mut out, st.dev)
+                out.push(":")
+                std.text.push_u64(mut out, st.inode)
+                out.push(":")
+                std.text.push_i64(mut out, st.changed.ns)
+                out.push(":")
+                std.text.push_u64(mut out, st.len)
+            }
+            .Err(_) => out.push("-")
+        }
+        out.push(";")
+    }
+    .Some(out)
+}
+
+priv fn known(mut cache: drac.cache.Cache, key: str, stamp: Option<str>) -> Option<u64> needs { std.sys.Fs } {
+    if stamp is .Some(s) { cache.get_stamped<u64>(key, s) } else { .None }
+}
+
+priv fn remember(mut cache: drac.cache.Cache, key: str, stamp: Option<str>, count: u64) needs { std.sys.Fs } {
+    if stamp is .Some(s) { cache.put_stamped<u64>(key, s, count) }
+}
+
+priv fn cache_key(pm_id: str) -> str { "pkg_count_$pm_id" }
+
+/// One manager's count, cached under `pkg_count_<id>` until its database changes.
+pub fn count(mut cache: drac.cache.Cache, m: Manager) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
+    match m {
+        .Cargo => count_cargo(mut cache)?
+        .Nix => count_nix(mut cache)?
+        .Apk => count_apk(mut cache)?
+        .Dpkg => count_dpkg(mut cache)?
+        .Moss => count_moss(mut cache)?
+        .Pacman => count_pacman(mut cache)?
+        .Rpm => count_rpm(mut cache)?
+        .Xbps => count_xbps(mut cache)?
+        .Homebrew => count_homebrew(mut cache)?
+        .MacPorts => count_macports(mut cache)?
+        .Winget => count_winget(mut cache)?
+        .Chocolatey => count_chocolatey(mut cache)?
+        .Scoop => count_scoop(mut cache)?
+    }
+}
+
+/// The sum over `enabled`, failing only when every one of them failed.
+pub fn total(mut cache: drac.cache.Cache, enabled: Vec<Manager>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
+    let total_count = 0u64
+    let one_succeeded = false
+
+    for m in available() {
+        if enabled.contains(m) {
+            let (t, ok) = absorb_result(try count(mut cache, m), total_count, one_succeeded)
+            total_count = t
+            one_succeeded = ok
+        }
+    }
+
+    if !one_succeeded && total_count == 0 {
+        fail drac.Error.new(.UnavailableFeature, "No package managers found or none reported counts (feature not available)")
+    }
+    total_count
+}
+
+priv fn absorb_result(res: Result<u64, drac.Error>, total_count: u64, one_succeeded: bool) -> (u64, bool) needs { std.Log } {
+    match res {
+        .Ok(n) => (total_count + n, true)
+        .Err(e) => {
+            if e.code is .NotFound || e.code is .ApiUnavailable || e.code is .NotSupported {
+                std.Log.log(.Debug, LOG_TARGET, e.message)
+            } else {
+                std.Log.log(.Error, LOG_TARGET, e.message)
+            }
+            (total_count, one_succeeded)
+        }
+    }
+}
+
+/// Each enabled manager's count by name; a manager that failed is logged and left out.
+pub fn get_individual_counts(mut cache: drac.cache.Cache, enabled: Vec<Manager>) -> Map<str, u64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
+    let counts = Map.new<str, u64>()
+    let one_succeeded = false
+
+    for m in available() {
+        if enabled.contains(m) {
+            one_succeeded = record_count(mut counts, manager_name(m), try count(mut cache, m), one_succeeded)
+        }
+    }
+
+    if !one_succeeded && counts.len() == 0 {
+        // The C++ code checks this twice with two messages; the first wins.
+        fail drac.Error.new(.UnavailableFeature, "No enabled package managers for this platform.")
+    }
+    counts
+}
+
+priv fn record_count(mut counts: Map<str, u64>, name: str, res: Result<u64, drac.Error>, one_succeeded: bool) -> bool needs { std.Log } {
+    match res {
+        .Ok(n) => {
+            counts.insert(name.clone(), n)
+            true
+        }
+        .Err(e) => {
+            if e.code is .NotFound || e.code is .ApiUnavailable || e.code is .NotSupported {
+                std.Log.log(.Debug, LOG_TARGET, e.message)
+            } else {
+                std.Log.log(.Error, LOG_TARGET, e.message)
+            }
+            one_succeeded
+        }
+    }
+}
+
+pub fn count_apk(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Log } fails { drac.Error } {
+    let key = cache_key("apk")
+    let stamp = stamp_of(cache, ["/lib/apk/db/installed"])
+    if known(mut cache, key, stamp) is .Some(v) { return v }
+    let v = count_apk_uncached()?
+    remember(mut cache, key, stamp, v)
+    v
+}
+
+priv fn count_apk_uncached() -> u64 needs { std.sys.Fs, std.Log } fails { drac.Error } {
+    let path = "/lib/apk/db/installed"
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(_) => ()
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail drac.Error.new(.NotFound, "Apk database path '$path' does not exist")
+            }
+            std.Log.log(.Warn, LOG_TARGET, "Filesystem error checking for Apk DB at '$path': ${e.kind.message()}")
+            fail drac.Error.new(.IoError, "Filesystem error checking Apk DB: ${e.kind.message()}")
+        }
+    }
+    let bytes = std.sys.Fs.read(path) catch { e => { let _ = e; fail drac.Error.new(.IoError, "Failed to open Apk database file '$path'") } }
+    let count = 0u64
+    let view = bytes.view_of()
+    for i in 0..view.len() {
+        if view[i] == 10u8 && (i == 0 || view[i - 1] == 10u8) { count += 1 }
+    }
+    count
+}
+
+pub fn count_dpkg(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Log } fails { drac.Error } {
+    count_directory(mut cache, "dpkg", "/var/lib/dpkg/info", .Some(".list"), false)?
+}
+
+pub fn count_moss(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let count = get_count_from_db(mut cache, "moss", "/.moss/db/install", "SELECT COUNT(*) FROM meta")?
+    if count > 0 { count - 1 } else { count }
+}
+
+pub fn count_pacman(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Log } fails { drac.Error } {
+    count_directory(mut cache, "pacman", "/var/lib/pacman/local", .None, true)?
+}
+
+pub fn count_rpm(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    get_count_from_db(mut cache, "rpm", "/var/lib/rpm/rpmdb.sqlite", "SELECT COUNT(*) FROM Installtid")?
+}
+
+pub fn count_xbps(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
+    let dir = "/var/db/xbps"
+    let entries = std.sys.Fs.list(dir) catch { e => fail drac.Error.new(.NotFound, "Xbps database path '$dir' is not readable: ${e.kind.message()}") }
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with("pkgdb-") && name.ends_with(".plist") {
+            let path = std.path.join(dir, name)
+            return get_count_from_plist(mut cache, "xbps", path)?
+        }
+    }
+    fail drac.Error.new(.NotFound, "No Xbps database found")
+}
+
+/// Homebrew casks and formulae: the entries in both Cellar directories, minus the `.` each lists.
+pub fn count_homebrew(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Log } fails { drac.Error } {
+    let key = cache_key("homebrew_total")
+    let stamp = stamp_of(cache, ["/opt/homebrew/Cellar", "/usr/local/Cellar"])
+    if known(mut cache, key, stamp) is .Some(v) { return v }
+    let v = count_homebrew_uncached()?
+    remember(mut cache, key, stamp, v)
+    v
+}
+
+priv fn count_homebrew_uncached() -> u64 needs { std.sys.Fs, std.Log } fails { drac.Error } {
+    let cellars: [str; 2] = ["/opt/homebrew/Cellar", "/usr/local/Cellar"]
+    let count = 0u64
+    for cellar in cellars {
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cellar))) {
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind is .NotFound { continue }
+                fail drac.Error.new(.ResourceExhausted, "fs::exists('$cellar') failed: ${e.kind.message()} (resource exhausted or API unavailable)")
+            }
+        }
+        let dir_count = get_count_from_directory_no_cache("homebrew_Cellar", cellar, .None, true) catch { e => {
+            if e.code is .NotFound { continue }
+            fail e
+        } }
+        count += dir_count
+    }
+    if count == 0 {
+        fail drac.Error.new(.NotFound, "No Homebrew packages found in any Cellar directory")
+    }
+    count
+}
+
+/// MacPorts' installed ports, from its SQLite registry.
+pub fn count_macports(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    get_count_from_db(mut cache, "macports", "/opt/local/var/macports/registry/registry.db", "SELECT COUNT(*) FROM ports WHERE state='installed';")?
+}
+
+/// Chocolatey's packages: the folders in its `lib`.
+pub fn count_chocolatey(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { drac.Error } {
+    let root = std.sys.Env.var("ChocolateyInstall") ?? "C:/ProgramData/chocolatey"
+    count_folders(mut cache, "chocolatey", "$root/lib")?
+}
+
+/// Scoop's apps: the folders in its `apps`.
+pub fn count_scoop(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { drac.Error } {
+    let root = if std.sys.Env.var("SCOOP") is .Some(dir) {
+        dir
+    } else if drac.env.home() is .Some(home) {
+        "$home/scoop"
+    } else {
+        fail drac.Error.new(.ConfigurationError, "Could not determine Scoop installation directory (SCOOP and USERPROFILE environment variables not found)")
+    }
+    count_folders(mut cache, "scoop", "$root/apps")?
+}
+
+priv fn count_folders(mut cache: drac.cache.Cache, pm_id: str, dir: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
+    let key = cache_key(pm_id)
+    let stamp = stamp_of(cache, [dir.clone()])
+    if known(mut cache, key, stamp) is .Some(v) { return v }
+    let entries = std.sys.Fs.list(dir) catch { e => fail drac.Error.new(if e.kind is .NotFound { .NotFound } else { .IoError }, "Can't read '$dir': ${e.kind.message()}") }
+    let count: u64 = 0
+    for entry in entries {
+        if entry.kind is .Dir { count += 1 }
+    }
+    remember(mut cache, key, stamp, count)
+    count
+}
+
+/// WinGet's packages: the rows of `ids` in the database each of its sources has.
+pub fn count_winget(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let .Some(local) = std.sys.Env.var("LOCALAPPDATA") else { fail drac.Error.new(.ConfigurationError, "LOCALAPPDATA is not set") }
+    let state = "$local/Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState"
+    let entries = std.sys.Fs.list(state) catch { std.sys.IoError { .. } => fail drac.Error.new(.NotFound, "WinGet is not installed") }
+    let count: u64 = 0
+    let found = false
+    for entry in entries {
+        if !(entry.kind is .Dir) || entry.name.starts_with(".") { continue }
+        let rows = get_count_from_db(mut cache, "winget_${entry.name}", "$state/${entry.name}/installed.db", "SELECT COUNT(*) FROM ids") catch { drac.Error { .. } => continue }
+        count += rows
+        found = true
+    }
+    if !found { fail drac.Error.new(.NotFound, "No WinGet tracking catalog found") }
+    count
+}
+
+pub fn get_count_from_plist(mut cache: drac.cache.Cache, pm_id: str, plist_path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
+    let key = cache_key(pm_id)
+    let stamp = stamp_of(cache, [plist_path.clone()])
+    if known(mut cache, key, stamp) is .Some(v) { return v }
+    let v = count_plist_uncached(plist_path)?
+    remember(mut cache, key, stamp, v)
+    v
+}
+
+priv fn count_plist_uncached(plist_path: str) -> u64 needs { std.sys.Fs } fails { drac.Error } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(plist_path)) catch { e => fail drac.Error.new(.NotFound, "Failed to read plist file '$plist_path': ${e.kind.message()}") }
+    let bytes = std.sys.Fs.read(plist_path) catch { e => { let _ = e; fail drac.Error.new(.IoError, "Failed to read plist file '$plist_path'") } }
+    let count = count_installed_in_plist_bytes(bytes.view_of()) catch { e => fail drac.Error.new(e.code, "${e.message} ('$plist_path')") }
+    if count == 0 {
+        fail drac.Error.new(.NotFound, "No installed packages found in plist file '$plist_path' (empty package list)")
+    }
+    count
+}
+
+pub fn count_directory(mut cache: drac.cache.Cache, pm_id: str, dir_path: str, filter: Option<str>, subtract_one: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Log } fails { drac.Error } {
+    let key = cache_key(pm_id)
+    let stamp = stamp_of(cache, [dir_path.clone()])
+    if known(mut cache, key, stamp) is .Some(v) { return v }
+    let v = get_count_from_directory_no_cache(pm_id, dir_path, filter, subtract_one)?
+    remember(mut cache, key, stamp, v)
+    v
+}
+
+pub fn get_count_from_directory_no_cache(pm_id: str, dir_path: str, filter: Option<str>, subtract_one: bool) -> u64 needs { std.sys.Fs, std.Log } fails { drac.Error } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir_path))) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail drac.Error.new(.NotFound, "$pm_id path is not a directory: $dir_path")
+            }
+        }
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail drac.Error.new(.NotFound, "$pm_id path is not a directory: $dir_path")
+            }
+            fail drac.Error.new(.ResourceExhausted, "Filesystem error checking if '$dir_path' is a directory: ${e.kind.message()} (resource exhausted or API unavailable)")
+        }
+    }
+
+    let listing = std.sys.Fs.list_lossless(dir_path) catch { e => fail drac.Error.new(.ResourceExhausted, "Failed to create iterator for $pm_id directory '$dir_path': ${e.kind.message()} (resource exhausted or API unavailable)") }
+
+    let count = 0u64
+    if filter is .Some(ext) {
+        for entry in listing.entries {
+            if entry.name.len() == 0 { continue }
+            let regular = if entry.kind is .File {
+                true
+            } else if entry.kind is .Symlink {
+                let full = std.path.join(dir_path, entry.name)
+                match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) {
+                    .Ok(es) => es.kind is .File
+                    .Err(e) => {
+                        std.Log.log(.Warn, LOG_TARGET, "Error stating entry '$full' in $pm_id directory: ${e.kind.message()}")
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+            if regular && extension_matches(entry.name, ext) { count += 1 }
+        }
+        let dir_os = std.path.OsPath.from_str(dir_path)
+        for raw in listing.invalid {
+            let full_os = dir_os.join(raw.view_of())
+            match (try std.sys.Fs.stat_follow_os(full_os)) {
+                .Ok(es) => {
+                    if es.kind is .File && extension_matches_bytes(raw.view_of(), ext) { count += 1 }
+                }
+                .Err(e) => {
+                    std.Log.log(.Warn, LOG_TARGET, "Error stating entry '${std.path.OsPath.to_str_lossy(full_os)}' in $pm_id directory: ${e.kind.message()}")
+                }
+            }
+        }
+    } else {
+        count = listing.entries.len() + listing.invalid.len()
+    }
+    if subtract_one && count > 0 { count - 1 } else { count }
+}
+
+priv fn extension_matches_bytes(name: [u8], ext: str) -> bool {
+    if name.len() == 0 { return false }
+    if name.len() == 1 && name[0] == '.' { return false }
+    if name.len() == 2 && name[0] == '.' && name[1] == '.' { return false }
+    let i = name.len()
+    let dot: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = dot else { return false }
+    if pos == 0 { return false }
+    let tail = name[pos..]
+    if tail.len() != ext.len() { return false }
+    for j in 0..tail.len() {
+        if tail[j] != ext.byte(j) { return false }
+    }
+    true
+}
+
+/// `std::filesystem::path::extension()` equality against `ext`.
+priv fn extension_matches(name: str, ext: str) -> bool {
+    if name.len() == 0 || name == "." || name == ".." { return false }
+    let i = name.len()
+    let dot: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = dot else { return false }
+    if pos == 0 { return false }
+    let tail = name[pos..]
+    tail.len() == ext.len() && tail == ext
+}
+
+pub fn get_count_from_db(mut cache: drac.cache.Cache, pm_id: str, db_path: str, count_query: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let key = cache_key(pm_id)
+    let stamp = stamp_of(cache, [db_path.clone(), "${db_path}-wal"])
+    if known(mut cache, key, stamp) is .Some(v) { return v }
+    let v = count_db_uncached(pm_id, db_path, count_query)?
+    remember(mut cache, key, stamp, v)
+    v
+}
+
+priv fn count_db_uncached(pm_id: str, db_path: str, count_query: str) -> u64 needs { std.sys.Fs, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(db_path))) {
+        .Ok(st) => st
+        .Err(_) => fail drac.Error.new(.NotFound, "$pm_id database not found at '$db_path' (file does not exist or access denied)")
+    }
+
+    if drac.split.LEAN { fail drac.split.hand_over() }
+
+    let db = bsqlite.Database.open(db_path) catch { e => {
+        if e is .InvalidHeader || e is .Corrupt || e is .Truncated || e is .Unsupported {
+            fail drac.Error.new(.ApiUnavailable, "Failed to prepare query '$count_query': ${sqlite_open_text(e)}")
+        }
+        if st.kind is .Dir {
+            fail drac.Error.new(.ApiUnavailable, "Failed to open database '$db_path': disk I/O error")
+        }
+        if st.kind is .File && st.len == 0 {
+            fail drac.Error.new(.ApiUnavailable, "Failed to prepare query '$count_query': no such table: ${query_after_from(count_query)}")
+        }
+        fail drac.Error.new(.ApiUnavailable, "Failed to open database '$db_path': ${sqlite_open_text(e)}")
+    } }
+    defer bsqlite.Database.close(move db)
+
+    let rows = db.query_params(count_query, []) catch { e => {
+        if e is .Sql || e is .Usage || e is .Ambiguous || e is .NotFound {
+            fail drac.Error.new(.ApiUnavailable, "Failed to prepare query '$count_query': ${sqlite_prepare_text(e, count_query)}")
+        }
+        fail drac.Error.new(.ApiUnavailable, "Failed to query $pm_id database '$db_path': ${sqlite_error_text(e)}")
+    } }
+    if rows.rows.len() == 0 {
+        fail drac.Error.new(.ParseError, "No rows returned by $pm_id DB COUNT query (empty result set)")
+    }
+    let count: i64 = match bsqlite.RowSet.cell(rows, 0, 0) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+    if count < 0 {
+        fail drac.Error.new(.CorruptedData, "Negative count returned by $pm_id DB COUNT query (corrupt database data)")
+    }
+    count.to_u64()
+}
+
+priv fn sqlite_open_text(e: bsqlite.Error) -> str {
+    match e {
+        .InvalidHeader | .Corrupt | .Truncated => "file is not a database"
+        .Busy => "database is locked"
+        .Full => "database or disk is full"
+        .Io => "unable to open database file"
+        .NotFound => "unable to open database file"
+        .Unsupported => "unsupported file format"
+        _ => "unable to open database file"
+    }
+}
+
+priv fn sqlite_prepare_text(e: bsqlite.Error, query: str) -> str {
+    if e is .NotFound {
+        let table = query_after_from(query)
+        return "no such table: $table"
+    }
+    sqlite_error_text(e)
+}
+
+priv fn query_after_from(query: str) -> str {
+    let i = 0u64
+    let n = query.len()
+    while i + 5 <= n {
+        if query.byte(i) == 'F' && query.byte(i + 1) == 'R' && query.byte(i + 2) == 'O' && query.byte(i + 3) == 'M' && query.byte(i + 4) == ' ' {
+            let start = i + 5
+            let end = find_space(query, start)
+            return query[start..end].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn find_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ' ' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn sqlite_error_text(e: bsqlite.Error) -> str {
+    match e {
+        .InvalidHeader | .Corrupt | .Truncated => "database disk image is malformed"
+        .Busy => "database is locked"
+        .Full => "database or disk is full"
+        .Io => "disk I/O error"
+        .Unsupported => "unsupported file format"
+        .Sql { .. } => "syntax error"
+        .NotFound => "no such table"
+        _ => "database error"
+    }
+}
+
+pub fn count_nix(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows { fail drac.Error.new(.NotSupported, "There is no Nix on Windows") }
+    let key = cache_key("nix_profiles")
+    let stamp = stamp_of(cache, nix_profiles())
+    if known(mut cache, key, stamp) is .Some(v) { return v }
+    let v = count_nix_uncached()?
+    remember(mut cache, key, stamp, v)
+    v
+}
+
+pub fn count_cargo(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env } fails { drac.Error } {
+    let directory: str = ""
+    if std.sys.Env.var("CARGO_HOME") is .Some(v) {
+        directory = v
+    } else if std.sys.Env.var("HOME") is .Some(h) {
+        directory = std.path.join(h, ".cargo")
+    } else if drac.env.home() is .Some(h) {
+        directory = std.path.join(h, ".cargo")
+    }
+    count_cargo_in(directory)?
+}
+
+priv fn count_cargo_in(directory: str) -> u64 needs { std.sys.Fs } fails { drac.Error } {
+    if directory.len() == 0 {
+        fail drac.Error.new(.ConfigurationError, "Cargo home is not configured")
+    }
+    let path = std.path.join(directory, ".crates2.json")
+    let size = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => st.len
+        .Err(_) => fail drac.Error.new(.NotFound, "Cargo install inventory .crates2.json is absent")
+    }
+    if size > 16 * 1024 * 1024 {
+        fail drac.Error.new(.ResourceExhausted, "Cargo inventory is too large")
+    }
+    let bytes = std.sys.Fs.read(path) catch { e => { let _ = e; fail drac.Error.new(.IoError, "Cannot read Cargo inventory") } }
+    let doc = std.json.Doc.parse_bytes(bytes) catch { std.json.Bad { .. } => fail drac.Error.new(.ParseError, "Invalid Cargo install inventory") }
+    let root = doc.root()
+    if !root.is_object() {
+        fail drac.Error.new(.ParseError, "Cargo inventory is not an object")
+    }
+    let installs = match root.get("installs") {
+        .Some(v) => v
+        .None => fail drac.Error.new(.ParseError, "Cargo inventory is missing its installs map")
+    }
+    if !installs.is_object() {
+        fail drac.Error.new(.ParseError, "Cargo inventory is missing its installs map")
+    }
+    installs.len()
+}
+
+/// Counts installed packages in the contents of an xbps package database plist.
+pub fn count_installed_in_plist(plist: str) -> u64 fails { drac.Error } {
+    let bytes = std.bytes.of_str(plist)
+    count_installed_in_plist_bytes(bytes.view_of())?
+}
+
+priv fn plist_bytes_eq(s: [u8], pat: str) -> bool {
+    if s.len() != pat.len() { return false }
+    for i in 0..pat.len() {
+        if s[i] != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn count_installed_in_plist_bytes(plist: [u8]) -> u64 fails { drac.Error } {
+    let count = 0u64
+    let dict_depth = 0u64
+    let saw_root = false
+    let after_state_key = false
+    let pos = 0u64
+
+    while find_byte(plist, pos, '<') is .Some(start) {
+        let rest_at = start + 1
+        let term_len = 1u64
+        if starts_with_at(plist, rest_at, "!--") {
+            term_len = 3
+        } else if starts_with_at(plist, rest_at, "![CDATA[") {
+            term_len = 3
+        }
+        let end_opt = if term_len == 1 {
+            find_byte(plist, rest_at, '>')
+        } else if starts_with_at(plist, rest_at, "!--") {
+            find_str(plist, rest_at, "-->")
+        } else {
+            find_str(plist, rest_at, "]]>")
+        }
+        let .Some(end) = end_opt else {
+            fail drac.Error.new(.ParseError, "Truncated plist (unterminated tag)")
+        }
+        let tag = plist[rest_at..end]
+        pos = end + term_len
+
+        if tag.len() == 0 { continue }
+        let first = tag[0]
+        if first == '!' || first == '?' { continue }
+
+        let is_closing = first == '/'
+        let is_self_closing = tag[tag.len() - 1] == '/'
+
+        // std::string_view::find_first_of(" \t\r\n/", 1)
+        let sep = tag.len()
+        let i = 1u64
+        while i < tag.len() {
+            let b = tag[i]
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '/' {
+                sep = i
+                break
+            }
+            i += 1
+        }
+        let name_start = if is_closing { 1u64 } else { 0u64 }
+        let name_end = if sep < name_start { name_start } else { sep }
+        let e = if name_end <= tag.len() { name_end } else { tag.len() }
+        let name = tag[name_start..e]
+
+        if is_closing {
+            if plist_bytes_eq(name, "dict") {
+                if dict_depth == 0 {
+                    fail drac.Error.new(.ParseError, "Malformed plist (unbalanced </dict>)")
+                }
+                dict_depth -= 1
+                after_state_key = false
+            }
+            continue
+        }
+
+        if dict_depth == 2 {
+            if plist_bytes_eq(name, "key") {
+                after_state_key = !is_self_closing && plist_bytes_eq(text_at(plist, pos), "state")
+                continue
+            }
+            if after_state_key && plist_bytes_eq(name, "string") && !is_self_closing && plist_bytes_eq(text_at(plist, pos), "installed") {
+                count += 1
+            }
+            after_state_key = false
+        }
+
+        if plist_bytes_eq(name, "dict") && !is_self_closing {
+            saw_root = true
+            dict_depth += 1
+        }
+    }
+
+    if !saw_root {
+        fail drac.Error.new(.CorruptedData, "No <dict> element found in plist (corrupt plist structure)")
+    }
+    if dict_depth != 0 {
+        fail drac.Error.new(.ParseError, "Truncated plist (unclosed <dict>)")
+    }
+    count
+}
+
+priv fn find_byte(s: [u8], from: u64, c: u8) -> Option<u64> {
+    if from >= s.len() { return .None }
+    let i = from
+    while i < s.len() {
+        if s[i] == c { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn starts_with_at(s: [u8], at: u64, pat: str) -> bool {
+    if at > s.len() || pat.len() > s.len() - at { return false }
+    let i = 0u64
+    while i < pat.len() {
+        if s[at + i] != pat.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_str(s: [u8], from: u64, pat: str) -> Option<u64> {
+    if pat.len() == 0 { return .Some(from) }
+    if from >= s.len() || pat.len() > s.len() - from { return .None }
+    let last = s.len() - pat.len()
+    let i = from
+    while i <= last {
+        if starts_with_at(s, i, pat) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn text_at(plist: [u8], pos: u64) -> [u8] {
+    let start = if pos <= plist.len() { pos } else { plist.len() }
+    let end = find_byte(plist, start, '<') ?? plist.len()
+    plist[start..end]
+}

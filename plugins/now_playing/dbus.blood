@@ -1,0 +1,1304 @@
+/// Minimal D-Bus client covering the MPRIS calls `now_playing` needs.
+namespace now_playing.dbus
+
+priv const FIXED_HEADER_SIZE: u64 = 16
+priv const MAX_MESSAGE_SIZE: u64 = 134_217_728
+priv const MAX_AUTH_LINE: u64 = 4096
+priv const MAX_NESTING_DEPTH: u32 = 64
+priv const CALL_TIMEOUT_NS: u64 = 100_000_000
+priv const SESSION_TIMEOUT_NS: u64 = 1_000_000_000
+priv const OVERALL_TIMEOUT_NS: u64 = 3_000_000_000
+priv const SUN_PATH_SIZE: u64 = 108
+
+/// What one MPRIS player reported.
+pub struct MediaData {
+    pub title: Option<str>
+    pub artist: Option<str>
+    pub album: Option<str>
+    pub player_name: Option<str>
+}
+
+priv struct SockAddress {
+    path: Vec<u8>
+    is_abstract: bool
+}
+
+priv struct Conn {
+    fd: std.os.Fd
+    serial: u32
+    input: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Reader {
+    data: [u8]
+    pos: u64
+    big: bool
+}
+
+priv struct Message {
+    bytes: Vec<u8>
+    mtype: u8
+    big: bool
+    reply_serial: u32
+    body_start: u64
+    signature: str
+    error_name: str
+}
+
+priv struct Ranked {
+    rank: i32
+    idx: u64
+    player: str
+}
+
+priv enum Pick {
+    Waiting(u64)
+    Nothing
+    Found(u64)
+}
+
+priv enum ReadResult {
+    Got(Message)
+    Skip
+    Stop
+}
+
+priv struct Pending {
+    serial: u32
+    idx: u64
+    kind: u8
+}
+
+priv fn align_up(value: u64, alignment: u64) -> u64 {
+    if alignment <= 1 {
+        return value
+    }
+    let rem = value % alignment
+    if rem == 0 {
+        value
+    } else {
+        value + (alignment - rem)
+    }
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn alignment_of(code: u8) -> u64 {
+    if code == 'n' || code == 'q' {
+        2
+    } else if code == 'b' || code == 'i' || code == 'u' || code == 'h' || code == 's' || code == 'o' || code == 'a' {
+        4
+    } else if code == 'x' || code == 't' || code == 'd' || code == '(' || code == '{' {
+        8
+    } else {
+        1
+    }
+}
+
+priv fn complete_type_end(sig: str, pos: u64) -> Option<u64> {
+    if pos >= sig.len() {
+        return .None
+    }
+    let c = sig.byte(pos)
+    if c == 'a' {
+        return complete_type_end(sig, pos + 1)
+    }
+    if c == '(' || c == '{' {
+        let close: u8 = if c == '(' { ')' } else { '}' }
+        let p = pos + 1
+        while p < sig.len() && sig.byte(p) != close {
+            let next = match complete_type_end(sig, p) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            p = next
+        }
+        if p >= sig.len() {
+            return .None
+        }
+        return .Some(p + 1)
+    }
+    if c == 'y' || c == 'b' || c == 'n' || c == 'q' || c == 'i' || c == 'u' || c == 'x' || c == 't' || c == 'd' || c == 'h' || c == 's' || c == 'o' || c == 'g' || c == 'v' {
+        return .Some(pos + 1)
+    }
+    .None
+}
+
+priv fn is_single_complete_type(sig: str) -> bool {
+    match complete_type_end(sig, 0) {
+        .Some(end) => end == sig.len(),
+        .None => false,
+    }
+}
+
+priv fn reader_new(data: [u8], big: bool, start: u64) -> Reader {
+    Reader { data: data, pos: start, big: big }
+}
+
+priv fn r_advance(mut r: Reader, count: u64) -> bool {
+    let n = r.data.len()
+    if r.pos > n {
+        return false
+    }
+    if count > n - r.pos {
+        return false
+    }
+    r.pos += count
+    true
+}
+
+priv fn r_align(mut r: Reader, alignment: u64) -> bool {
+    let target = align_up(r.pos, alignment)
+    r_advance(mut r, target - r.pos)
+}
+
+priv fn r_byte(mut r: Reader) -> Option<u8> {
+    if !r_advance(mut r, 1) {
+        return .None
+    }
+    .Some(r.data[r.pos - 1])
+}
+
+priv fn r_uint32(mut r: Reader) -> Option<u32> {
+    if !r_align(mut r, 4) {
+        return .None
+    }
+    if !r_advance(mut r, 4) {
+        return .None
+    }
+    let p = r.pos - 4
+    let b0: u32 = r.data[p].to_u32()
+    let b1: u32 = r.data[p + 1].to_u32()
+    let b2: u32 = r.data[p + 2].to_u32()
+    let b3: u32 = r.data[p + 3].to_u32()
+    if r.big {
+        .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+    } else {
+        .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+}
+
+priv fn r_skip_string(mut r: Reader) -> bool {
+    let len_u32 = match r_uint32(mut r) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let len = len_u32.to_u64()
+    if !r_advance(mut r, len) {
+        return false
+    }
+    if !r_advance(mut r, 1) {
+        return false
+    }
+    r.data[r.pos - 1] == 0
+}
+
+priv fn r_string_bounds(mut r: Reader) -> Option<(u64, u64)> {
+    let len_u32 = match r_uint32(mut r) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let len = len_u32.to_u64()
+    if !r_advance(mut r, len) {
+        return .None
+    }
+    if !r_advance(mut r, 1) {
+        return .None
+    }
+    if r.data[r.pos - 1] != 0 {
+        return .None
+    }
+    let start = r.pos - len - 1
+    let end = r.pos - 1
+    .Some((start, end))
+}
+
+priv fn r_string(mut r: Reader) -> Option<str> {
+    let .Some((start, end)) = r_string_bounds(mut r) else {
+        return .None
+    }
+    let parsed: Option<str> = try {
+        Option.Some(std.bytes.to_str(r.data[start..end])?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn bytes_eq_str(d: [u8], s: str) -> bool {
+    if d.len() != s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if d[i] != s.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn bytes_starts_with_str(d: [u8], s: str) -> bool {
+    if d.len() < s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if d[i] != s.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn r_skip_signature(mut r: Reader) -> bool {
+    let len_u8 = match r_byte(mut r) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let len = len_u8.to_u64()
+    if !r_advance(mut r, len) {
+        return false
+    }
+    if !r_advance(mut r, 1) {
+        return false
+    }
+    r.data[r.pos - 1] == 0
+}
+
+priv fn r_signature(mut r: Reader) -> Option<str> {
+    let len_u8 = match r_byte(mut r) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let len = len_u8.to_u64()
+    if !r_advance(mut r, len) {
+        return .None
+    }
+    if !r_advance(mut r, 1) {
+        return .None
+    }
+    if r.data[r.pos - 1] != 0 {
+        return .None
+    }
+    let start = r.pos - len - 1
+    let end = r.pos - 1
+    let parsed: Option<str> = try {
+        Option.Some(std.bytes.to_str(r.data[start..end])?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn r_begin_array(mut r: Reader, element_code: u8) -> Option<u64> {
+    let len_u32 = match r_uint32(mut r) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !r_align(mut r, alignment_of(element_code)) {
+        return .None
+    }
+    let len = len_u32.to_u64()
+    let n = r.data.len()
+    if r.pos > n {
+        return .None
+    }
+    if len > n - r.pos {
+        return .None
+    }
+    .Some(r.pos + len)
+}
+
+priv fn skip_value(mut r: Reader, ty: str, depth: u32) -> bool {
+    if ty.len() == 0 || depth > MAX_NESTING_DEPTH {
+        return false
+    }
+    let c = ty.byte(0)
+    if c == 'y' {
+        return r_advance(mut r, 1)
+    }
+    if c == 'n' || c == 'q' {
+        if !r_align(mut r, 2) {
+            return false
+        }
+        return r_advance(mut r, 2)
+    }
+    if c == 'b' || c == 'i' || c == 'u' || c == 'h' {
+        if !r_align(mut r, 4) {
+            return false
+        }
+        return r_advance(mut r, 4)
+    }
+    if c == 'x' || c == 't' || c == 'd' {
+        if !r_align(mut r, 8) {
+            return false
+        }
+        return r_advance(mut r, 8)
+    }
+    if c == 's' || c == 'o' {
+        return r_skip_string(mut r)
+    }
+    if c == 'g' {
+        return r_skip_signature(mut r)
+    }
+    if c == 'v' {
+        let inner = match r_signature(mut r) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if !is_single_complete_type(inner) {
+            return false
+        }
+        return skip_value(mut r, inner, depth + 1)
+    }
+    if c == 'a' {
+        if ty.len() < 2 {
+            return false
+        }
+        let end = match r_begin_array(mut r, ty.byte(1)) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        r.pos = end
+        return true
+    }
+    if c == '(' || c == '{' {
+        if !r_align(mut r, 8) {
+            return false
+        }
+        let close: u8 = if c == '(' { ')' } else { '}' }
+        let p: u64 = 1
+        while p < ty.len() && ty.byte(p) != close {
+            let next = match complete_type_end(ty, p) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if !skip_value(mut r, ty[p..next], depth + 1) {
+                return false
+            }
+            p = next
+        }
+        return p < ty.len()
+    }
+    false
+}
+
+priv fn r_skip(mut r: Reader, ty: str) -> bool {
+    if !is_single_complete_type(ty) {
+        return false
+    }
+    skip_value(mut r, ty, 0)
+}
+
+priv fn parse_message(move bytes: Vec<u8>) -> Message fails { drac.Error } {
+    let big = bytes.byte(0) == 'B'
+    let mtype = bytes.byte(1)
+    let r = Reader { data: bytes.view_of(), pos: 12, big: big }
+    let fields_len = match r_uint32(mut r) {
+        .Some(v) => v,
+        .None => fail drac.Error.new(.ParseError, "Malformed D-Bus header field"),
+    }
+    let fields_end = FIXED_HEADER_SIZE + fields_len.to_u64()
+    let reply_serial: u32 = 0
+    let body_signature: str = ""
+    let error_name: str = ""
+    while r.pos < fields_end {
+        if !r_align(mut r, 8) {
+            fail drac.Error.new(.ParseError, "Malformed D-Bus header field")
+        }
+        let code = match r_byte(mut r) {
+            .Some(v) => v,
+            .None => fail drac.Error.new(.ParseError, "Malformed D-Bus header field"),
+        }
+        let sig = match r_signature(mut r) {
+            .Some(v) => v,
+            .None => fail drac.Error.new(.ParseError, "Malformed D-Bus header field"),
+        }
+        if code == 5 && sig == "u" {
+            reply_serial = match r_uint32(mut r) {
+                .Some(v) => v,
+                .None => fail drac.Error.new(.ParseError, "Malformed D-Bus reply serial"),
+            }
+        } else if code == 8 && sig == "g" {
+            body_signature = match r_signature(mut r) {
+                .Some(v) => v,
+                .None => fail drac.Error.new(.ParseError, "Malformed D-Bus body signature"),
+            }
+        } else if code == 4 && sig == "s" {
+            error_name = match r_string(mut r) {
+                .Some(v) => v,
+                .None => fail drac.Error.new(.ParseError, "Malformed D-Bus error name"),
+            }
+        } else {
+            if !r_skip(mut r, sig) {
+                fail drac.Error.new(.ParseError, "Malformed D-Bus header field")
+            }
+        }
+    }
+    if r.pos != fields_end {
+        fail drac.Error.new(.ParseError, "D-Bus header fields overran their length")
+    }
+    let body_start = align_up(fields_end, 8)
+    Message {
+        bytes: bytes,
+        mtype: mtype,
+        big: big,
+        reply_serial: reply_serial,
+        body_start: body_start,
+        signature: body_signature,
+        error_name: error_name,
+    }
+}
+
+priv fn push_align(mut v: Vec<u8>, alignment: u64) {
+    let target = align_up(v.len(), alignment)
+    while v.len() < target {
+        v.push_byte(0)
+    }
+}
+
+priv fn push_u32_aligned(mut v: Vec<u8>, value: u32) {
+    push_align(mut v, 4)
+    v.push_u32_le(value)
+}
+
+priv fn push_string_field(mut v: Vec<u8>, s: str) {
+    push_u32_aligned(mut v, s.len().to_u32())
+    v.push_str(s)
+    v.push_byte(0)
+}
+
+priv fn push_signature_field(mut v: Vec<u8>, s: str) {
+    v.push_byte(s.len().to_u8())
+    v.push_str(s)
+    v.push_byte(0)
+}
+
+priv fn add_header_field(mut h: Vec<u8>, code: u8, sig: str, value: str) {
+    push_align(mut h, 8)
+    h.push_byte(code)
+    push_signature_field(mut h, sig)
+    if sig == "g" {
+        push_signature_field(mut h, value)
+    } else {
+        push_string_field(mut h, value)
+    }
+}
+
+priv fn build_method_call(serial: u32, destination: str, path: str, interface: str, member: str, args: [str]) -> Vec<u8> {
+    let body = Vec.with_capacity_u8(64)
+    for arg in args {
+        push_string_field(mut body, arg)
+    }
+    let h = Vec.with_capacity_u8(128)
+    h.push_byte('l')
+    h.push_byte(1)
+    h.push_byte(0)
+    h.push_byte(1)
+    push_u32_aligned(mut h, body.len().to_u32())
+    push_u32_aligned(mut h, serial)
+    let fields_len_offset = h.len()
+    push_u32_aligned(mut h, 0)
+    add_header_field(mut h, 1, "o", path)
+    add_header_field(mut h, 2, "s", interface)
+    add_header_field(mut h, 3, "s", member)
+    add_header_field(mut h, 6, "s", destination)
+    if args.len() > 0 {
+        let sig = std.text.with_capacity(args.len())
+        let i: u64 = 0
+        while i < args.len() {
+            sig.push("s")
+            i += 1
+        }
+        add_header_field(mut h, 8, "g", sig)
+    }
+    let fields_len = (h.len() - FIXED_HEADER_SIZE).to_u32()
+    h.put_u32_le(fields_len_offset, fields_len)
+    push_align(mut h, 8)
+    h.push_bytes(body.view_of())
+    h
+}
+
+priv fn conn_close(move c: Conn) needs { std.os.Libc } {
+    let Conn { fd, serial: _, input: _ } = move c
+    std.os.close_quiet(move fd)
+}
+
+priv fn wait_for(conn: Conn, events: i16, deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail drac.Error.new(.Timeout, "Timed out waiting for D-Bus")
+        }
+        let rem_ns = deadline - now
+        let rem_ms = (rem_ns + 999_999) / 1_000_000
+        let timeout_ms: i32 = if rem_ms > 2_147_483_647 { 2_147_483_647 } else { rem_ms.to_i32() }
+        let batch = std.os.poll_batch(conn.fd.borrow().raw_fd(), events)
+        let ready_opt: Option<i32> = try {
+            Option.Some(std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?)
+        } catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail drac.Error.new(.IoError, "poll() on D-Bus socket failed: ${e.message()}")
+                }
+            }
+        }
+        if ready_opt is .Some(ready) {
+            if ready > 0 {
+                return
+            }
+        }
+    }
+}
+
+priv fn send_bytes(mut conn: Conn, data: [u8], deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let off: u64 = 0
+    while off < data.len() {
+        let sent_opt: Option<u64> = try {
+            Option.Some(std.os.send(conn.fd, data[off..])?)
+        } catch {
+            e => {
+                if e.code == std.os.EAGAIN {
+                    wait_for(conn, std.os.POLLOUT, deadline)?
+                    Option.None
+                } else if e.code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail drac.Error.new(.IoError, "Failed to write to D-Bus: ${e.message()}")
+                }
+            }
+        }
+        if sent_opt is .Some(sent) {
+            if sent > 0 {
+                off += sent
+            }
+        }
+    }
+}
+
+priv fn fill(mut conn: Conn, deadline: u64) -> () needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let chunk: [u8; 4096] = [0; 4096]
+    while true {
+        let got_opt: Option<u64> = try {
+            Option.Some(std.os.recv(conn.fd, mut chunk)?)
+        } catch {
+            e => {
+                if e.code == std.os.EAGAIN {
+                    wait_for(conn, std.os.POLLIN, deadline)?
+                    Option.None
+                } else if e.code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail drac.Error.new(.IoError, "Failed to read from D-Bus: ${e.message()}")
+                }
+            }
+        }
+        if got_opt is .Some(got) {
+            if got > 0 {
+                conn.input.push_bytes(chunk[0..got])
+                return
+            }
+            fail drac.Error.new(.IoError, "D-Bus connection closed")
+        }
+    }
+}
+
+priv fn read_line(mut conn: Conn, deadline: u64) -> str needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    while true {
+        let n = conn.input.len()
+        let i: u64 = 0
+        let found: u64 = n
+        while i + 1 < n {
+            if conn.input.byte(i) == 13 && conn.input.byte(i + 1) == 10 {
+                found = i
+                break
+            }
+            i += 1
+        }
+        if found < n {
+            let line: str = try {
+                std.bytes.to_str(conn.input.view_range(0, found))?
+            } catch {
+                std.Malformed { .. } => fail drac.Error.new(.ParseError, "Malformed D-Bus authentication reply"),
+            }
+            conn.input.consume(found + 2)
+            return line
+        }
+        if n > MAX_AUTH_LINE {
+            fail drac.Error.new(.ParseError, "D-Bus authentication line too long")
+        }
+        fill(mut conn, deadline)?
+    }
+    ""
+}
+
+priv fn read_message(mut conn: Conn, deadline: u64) -> Message needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    while conn.input.len() < FIXED_HEADER_SIZE {
+        fill(mut conn, deadline)?
+    }
+    let endianness = conn.input.byte(0)
+    if (endianness != 'l' && endianness != 'B') || conn.input.byte(3) != 1 {
+        conn.input.clear()
+        fail drac.Error.new(.ParseError, "Unsupported D-Bus message encoding")
+    }
+    let big = endianness == 'B'
+    let fixed = Reader { data: conn.input.view_of(), pos: 4, big: big }
+    let body_len = match r_uint32(mut fixed) {
+        .Some(v) => v,
+        .None => fail drac.Error.new(.ParseError, "Unsupported D-Bus message encoding"),
+    }
+    fixed.pos = 12
+    let fields_len = match r_uint32(mut fixed) {
+        .Some(v) => v,
+        .None => fail drac.Error.new(.ParseError, "Unsupported D-Bus message encoding"),
+    }
+    if body_len.to_u64() > MAX_MESSAGE_SIZE || fields_len.to_u64() > MAX_MESSAGE_SIZE {
+        conn.input.clear()
+        fail drac.Error.new(.ParseError, "D-Bus message too large")
+    }
+    let total = align_up(FIXED_HEADER_SIZE + fields_len.to_u64(), 8) + body_len.to_u64()
+    if total > MAX_MESSAGE_SIZE {
+        conn.input.clear()
+        fail drac.Error.new(.ParseError, "D-Bus message too large")
+    }
+    while conn.input.len() < total {
+        fill(mut conn, deadline)?
+    }
+    let bytes = Vec.with_capacity_u8(total)
+    bytes.push_bytes(conn.input.view_range(0, total))
+    conn.input.consume(total)
+    parse_message(move bytes)?
+}
+
+/// `AUTH EXTERNAL` with the user id in hex, then `BEGIN`: the bus accepts what follows unasked.
+priv fn push_handshake(mut out: Vec<u8>) needs { drac.libc.Sys } {
+    let uid: u32 = std.os.current_euid() ?? drac.libc.Sys.getuid()
+    let decimal = std.text.with_capacity(24)
+    std.text.push_u64(mut decimal, uid.to_u64())
+    out.push_byte(0)
+    out.push_str("AUTH EXTERNAL ")
+    let i: u64 = 0
+    while i < decimal.len() {
+        let b = decimal.byte(i)
+        out.push_byte(hex_digit((b >> 4) & 0x0F))
+        out.push_byte(hex_digit(b & 0x0F))
+        i += 1
+    }
+    out.push_str("\r\nBEGIN\r\n")
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        (48 + n.to_u64()).to_u8()
+    } else {
+        (87 + n.to_u64()).to_u8()
+    }
+}
+
+priv fn error_detail(reply: Message) -> str {
+    if reply.signature.starts_with("s") {
+        let r = reader_new(reply.bytes.view_of(), reply.big, reply.body_start)
+        if r_string(mut r) is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn unescape_address_value(value: str) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity_u8(value.len())
+    let n = value.len()
+    let i: u64 = 0
+    while i < n {
+        let b = value.byte(i)
+        if b != '%' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 2 >= n {
+            return .None
+        }
+        let hi = hex_nibble(value.byte(i + 1))
+        let lo = hex_nibble(value.byte(i + 2))
+        let h = match hi {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let l = match lo {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push_byte((h << 4) | l)
+        i += 3
+    }
+    .Some(out)
+}
+
+priv fn make_socket_address(move path: Vec<u8>, is_abstract: bool) -> Option<SockAddress> {
+    if path.len() == 0 || path.len() + 1 > SUN_PATH_SIZE {
+        return .None
+    }
+    .Some(SockAddress { path: path, is_abstract: is_abstract })
+}
+
+priv fn parse_unix_address(entry: str) -> Option<SockAddress> {
+    if !std.text.starts_with(entry, "unix:") {
+        return .None
+    }
+    let n = entry.len()
+    let pos: u64 = 5
+    while pos < n {
+        let comma = std.text.find_byte_in(entry, pos, n, ',')
+        let equals = std.text.find_byte_in(entry, pos, comma, '=')
+        if equals < comma {
+            let key = entry[pos..equals]
+            let value = entry[equals + 1..comma]
+            let decoded_opt = unescape_address_value(value)
+            let decoded = match decoded_opt {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if key == "path" {
+                return make_socket_address(move decoded, false)
+            }
+            if key == "abstract" {
+                return make_socket_address(move decoded, true)
+            }
+        }
+        if comma >= n {
+            break
+        }
+        pos = comma + 1
+    }
+    .None
+}
+
+priv fn session_bus_addresses() -> Vec<SockAddress> needs { std.sys.Env } {
+    let result = Vec.new<SockAddress>()
+    let addr_opt = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS")
+    if addr_opt is .Some(addr) {
+        let n = addr.len()
+        if n > 0 {
+            let pos: u64 = 0
+            while pos < n {
+                let semi = std.text.find_byte_in(addr, pos, n, ';')
+                let entry = addr[pos..semi]
+                if parse_unix_address(entry) is .Some(sa) {
+                    result.push(sa)
+                }
+                if semi >= n {
+                    break
+                }
+                pos = semi + 1
+            }
+            return result
+        }
+    }
+    let runtime_opt = std.sys.Env.var("XDG_RUNTIME_DIR")
+    if runtime_opt is .Some(runtime_dir) {
+        if runtime_dir.len() > 0 {
+            let path = std.bytes.Bytes.with_capacity(runtime_dir.len() + 4)
+            path.push_str(runtime_dir)
+            path.push_str("/bus")
+            let path_vec = Vec.with_capacity_u8(path.len())
+            path_vec.push_bytes(path.view_of())
+            if make_socket_address(move path_vec, false) is .Some(sa) {
+                result.push(sa)
+            }
+        }
+    }
+    result
+}
+
+priv fn sockaddr_set_byte(mut sa: std.os.SockAddrIn, offset: u64, value: u8) {
+    if offset == 0 {
+        sa.len = value
+    } else if offset == 1 {
+        sa.family = value
+    } else if offset == 2 {
+        sa.port = (sa.port & 0xFF00) | value.to_u16()
+    } else if offset == 3 {
+        sa.port = (sa.port & 0x00FF) | (value.to_u16() << 8)
+    } else if offset >= 4 && offset < 8 {
+        let shift = ((offset - 4) * 8).to_u32()
+        let bv = value.to_u32() << shift
+        let mask: u32 = 0xFFFF_FFFF - (0xFF << shift)
+        sa.addr = (sa.addr & mask) | bv
+    } else if offset >= 8 && offset < 128 {
+        sa.zero[offset - 8] = value
+    }
+}
+
+priv fn make_sockaddr(path: [u8], is_abstract: bool) -> (std.os.SockAddrIn, u32) {
+    let sa = std.os.SockAddrIn { len: 1, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let start: u64 = if is_abstract { 3 } else { 2 }
+    let i: u64 = 0
+    while i < path.len() {
+        sockaddr_set_byte(mut sa, start + i, path[i])
+        i += 1
+    }
+    let len: u32 = (2 + path.len() + 1).to_u32()
+    (sa, len)
+}
+
+/// A connection whose handshake, `Hello` and `ListNames` are sent but not yet answered.
+pub struct Session {
+    priv conn: Conn
+    priv deadline: u64
+}
+
+/// A started session, as a value a plugin can keep until it collects.
+@derive(Copy)
+pub struct Asked {
+    fd: i32
+    serial: u32
+    deadline: u64
+}
+
+pub fn Session.suspend(move s: Session) -> Asked {
+    let Session { conn, deadline } = move s
+    let Conn { fd, serial, .. } = move conn
+    Asked { fd: std.os.into_raw(move fd), serial, deadline }
+}
+
+pub fn Asked.resume(p: Asked) -> Session {
+    Session { conn: Conn { fd: std.os.from_raw(p.fd), serial: p.serial, input: Vec.new() }, deadline: p.deadline }
+}
+
+/// Connects to the session bus and sends everything the first answer needs, without waiting.
+pub fn start() -> Session needs { std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    let addresses = session_bus_addresses()
+    if addresses.len() == 0 {
+        fail drac.Error.new(.ApiUnavailable, "No usable D-Bus session bus address (DBUS_SESSION_BUS_ADDRESS / XDG_RUNTIME_DIR)")
+    }
+    let deadline = std.sys.Clock.now() + SESSION_TIMEOUT_NS
+    let last_msg: str = ""
+    for address in addresses {
+        let raw = std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK, 0) catch {
+            e => fail drac.Error.new(.IoError, "Failed to create socket: ${e.message()}")
+        }
+        let fd = std.os.from_raw(raw)
+        let (sa, slen) = make_sockaddr(address.path.view_of(), address.is_abstract)
+        let cerr: Option<std.os.Errno> = try {
+            let _ = std.os.Libc.connect(raw, sa, slen)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        if cerr is .Some(e) {
+            last_msg = e.message()
+            std.os.close_quiet(move fd)
+            continue
+        }
+        let conn = Conn { fd: fd, serial: 2, input: Vec.new() }
+        errdefer conn_close(move conn)
+        let out = Vec.with_capacity_u8(384)
+        push_handshake(mut out)
+        out.push_bytes(build_method_call(1, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", []).view_of())
+        out.push_bytes(build_method_call(2, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", []).view_of())
+        send_bytes(mut conn, out.view_of(), deadline)?
+        return Session { conn, deadline }
+    }
+    fail drac.Error.new(.ApiUnavailable, "Failed to connect to the D-Bus session bus: $last_msg")
+}
+
+/// Reads the answers to `start`'s requests: the bus's names.
+priv fn read_names(mut conn: Conn, deadline: u64) -> Message needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let greeting = read_line(mut conn, deadline)?
+    if !greeting.starts_with("OK ") {
+        fail drac.Error.new(.PermissionDenied, "D-Bus authentication failed: $greeting")
+    }
+    let limit = deadline
+    while true {
+        let reply = read_message(mut conn, limit)?
+        if reply.mtype != 2 && reply.mtype != 3 { continue }
+        if reply.reply_serial != 1 && reply.reply_serial != 2 { continue }
+        let member = if reply.reply_serial == 1 { "Hello" } else { "ListNames" }
+        if reply.mtype == 3 {
+            fail drac.Error.new(.ApiUnavailable, "D-Bus $member failed: ${reply.error_name} ${error_detail(reply)}")
+        }
+        if reply.reply_serial == 2 { return reply }
+        limit = std.sys.Clock.now() + CALL_TIMEOUT_NS
+    }
+    fail drac.Error.new(.Timeout, "Timed out waiting for the D-Bus session bus")
+}
+
+priv fn list_players(reply: Message) -> Vec<str> fails { drac.Error } {
+    if reply.signature != "as" {
+        fail drac.Error.new(.ParseError, "Unexpected ListNames reply signature '${reply.signature}'")
+    }
+    let r = reader_new(reply.bytes.view_of(), reply.big, reply.body_start)
+    let .Some(end) = r_begin_array(mut r, 's') else {
+        fail drac.Error.new(.ParseError, "Malformed ListNames reply")
+    }
+    let players = Vec.new<str>()
+    let prefix = "org.mpris.MediaPlayer2."
+    while r.pos < end {
+        let .Some((start, stop)) = r_string_bounds(mut r) else {
+            fail drac.Error.new(.ParseError, "Malformed ListNames reply")
+        }
+        let bytes = r.data[start..stop]
+        if bytes_starts_with_str(bytes, prefix) {
+            let name: str = try {
+                std.bytes.to_str(bytes)?
+            } catch {
+                std.Malformed { .. } => fail drac.Error.new(.ParseError, "Malformed ListNames reply"),
+            }
+            players.push(name)
+        }
+    }
+    players.sort()
+    players
+}
+
+priv fn parse_status_reply(reply: Message) -> str fails { drac.Error } {
+    if reply.signature != "v" {
+        fail drac.Error.new(.ParseError, "PlaybackStatus is not a string")
+    }
+    let r = reader_new(reply.bytes.view_of(), reply.big, reply.body_start)
+    let .Some(vs) = r_signature(mut r) else {
+        fail drac.Error.new(.ParseError, "PlaybackStatus is not a string")
+    }
+    if vs != "s" {
+        fail drac.Error.new(.ParseError, "PlaybackStatus is not a string")
+    }
+    let .Some(status) = r_string(mut r) else {
+        fail drac.Error.new(.ParseError, "Malformed PlaybackStatus reply")
+    }
+    status
+}
+
+priv fn extract_player_name(bus_name: str) -> str {
+    let prefix = "org.mpris.MediaPlayer2."
+    if bus_name.starts_with(prefix) {
+        return bus_name[prefix.len()..].clone()
+    }
+    bus_name.clone()
+}
+
+priv fn non_empty(move value: Option<str>) -> Option<str> {
+    match move value {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn empty_media() -> MediaData {
+    MediaData { title: .None, artist: .None, album: .None, player_name: .None }
+}
+
+priv fn parse_metadata_reply(reply: Message) -> MediaData fails { drac.Error } {
+    if reply.signature != "v" {
+        fail drac.Error.new(.ParseError, "Properties.Get reply argument is not a variant")
+    }
+    let r = reader_new(reply.bytes.view_of(), reply.big, reply.body_start)
+    let .Some(ms) = r_signature(mut r) else {
+        fail drac.Error.new(.ParseError, "Metadata is not a dictionary array")
+    }
+    if ms != "a{sv}" {
+        fail drac.Error.new(.ParseError, "Metadata is not a dictionary array")
+    }
+    let .Some(end) = r_begin_array(mut r, '{') else {
+        fail drac.Error.new(.ParseError, "Malformed metadata dictionary")
+    }
+    let data = MediaData { title: .None, artist: .None, album: .None, player_name: .None }
+    while r.pos < end {
+        if !r_align(mut r, 8) {
+            fail drac.Error.new(.ParseError, "Malformed metadata entry")
+        }
+        let .Some((ks, ke)) = r_string_bounds(mut r) else {
+            fail drac.Error.new(.ParseError, "Malformed metadata entry")
+        }
+        let key_bytes = r.data[ks..ke]
+        let .Some(value_type) = r_signature(mut r) else {
+            fail drac.Error.new(.ParseError, "Malformed metadata entry")
+        }
+        let ok = true
+        if bytes_eq_str(key_bytes, "xesam:title") && value_type == "s" {
+            let value = r_string(mut r)
+            ok = value.is_some()
+            data.title = non_empty(move value)
+        } else if bytes_eq_str(key_bytes, "xesam:album") && value_type == "s" {
+            let value = r_string(mut r)
+            ok = value.is_some()
+            data.album = non_empty(move value)
+        } else if bytes_eq_str(key_bytes, "xesam:artist") && value_type == "as" {
+            let artists_end = r_begin_array(mut r, 's')
+            ok = artists_end.is_some()
+            if ok {
+                let .Some(aend) = artists_end else {
+                    fail drac.Error.new(.ParseError, "Malformed metadata value for 'xesam:artist'")
+                }
+                if r.pos < aend {
+                    let artist_value = r_string(mut r)
+                    data.artist = non_empty(move artist_value)
+                }
+                r.pos = aend
+            }
+        } else {
+            ok = r_skip(mut r, value_type)
+        }
+        if !ok {
+            let key_text: str = try {
+                std.bytes.to_str(key_bytes)?
+            } catch {
+                std.Malformed { .. } => "<metadata key>",
+            }
+            fail drac.Error.new(.ParseError, "Malformed metadata value for '$key_text'")
+        }
+    }
+    data
+}
+
+priv fn build_ranked(players: Vec<str>, status_done: Vec<u8>, ranks: Vec<i32>) -> Vec<Ranked> {
+    let ranked = Vec.new<Ranked>()
+    let i: u64 = 0
+    while i < players.len() {
+        if status_done[i] != 0 && ranks[i] >= 0 {
+            ranked.push(Ranked { rank: ranks[i], idx: i, player: players[i].clone() })
+        }
+        i += 1
+    }
+    ranked.sort_by { a, b =>
+        if a.rank < b.rank {
+            .Less
+        } else if a.rank > b.rank {
+            .Greater
+        } else {
+            std.text.cmp(a.player, b.player)
+        }
+    }
+    ranked
+}
+
+priv fn pick_winner(ranked: Vec<Ranked>, meta_done: Vec<u8>, metas: Vec<MediaData>) -> Pick {
+    let k: u64 = 0
+    while k < ranked.len() {
+        let idx = ranked[k].idx
+        if meta_done[idx] == 0 {
+            return .Waiting(idx)
+        }
+        if metas[idx].title.is_some() {
+            return .Found(idx)
+        }
+        k += 1
+    }
+    .Nothing
+}
+
+priv fn read_next(mut conn: Conn, deadline: u64) -> ReadResult needs { std.sys.Clock, std.os.Libc } {
+    let reply_opt: Option<Message> = try {
+        Option.Some(read_message(mut conn, deadline)?)
+    } catch {
+        drac.Error { code, .. } => {
+            if code == .ParseError {
+                return .Skip
+            }
+            return .Stop
+        }
+    }
+    let .Some(reply) = reply_opt else {
+        return .Stop
+    }
+    .Got(reply)
+}
+
+priv fn query_players(mut conn: Conn, players: Vec<str>, overall_deadline: u64) -> Option<MediaData> needs { std.sys.Clock, std.os.Libc } {
+    let n = players.len()
+    if n == 0 {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= overall_deadline {
+        return .None
+    }
+    let status_deadline = now + CALL_TIMEOUT_NS
+    let prealloc = if n > 256 { 256 } else { n }
+    let ranks: Vec<i32> = Vec.with_capacity(prealloc)
+    let status_done: Vec<u8> = Vec.with_capacity(prealloc)
+    let metas: Vec<MediaData> = Vec.with_capacity(prealloc)
+    let meta_done: Vec<u8> = Vec.with_capacity(prealloc)
+    let pending: Vec<Pending> = Vec.with_capacity(prealloc * 2)
+    let batch = Vec.with_capacity_u8(prealloc * 400)
+    let status_args: [str] = ["org.mpris.MediaPlayer2.Player", "PlaybackStatus"]
+    let meta_args: [str] = ["org.mpris.MediaPlayer2.Player", "Metadata"]
+    let i: u64 = 0
+    while i < n {
+        ranks.push(-1)
+        status_done.push(0)
+        metas.push(empty_media())
+        meta_done.push(0)
+        conn.serial += 1
+        let s1 = conn.serial
+        let m1 = build_method_call(s1, players[i], "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", status_args)
+        batch.push_bytes(m1.view_of())
+        pending.push(Pending { serial: s1, idx: i, kind: 0 })
+        conn.serial += 1
+        let s2 = conn.serial
+        let m2 = build_method_call(s2, players[i], "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", meta_args)
+        batch.push_bytes(m2.view_of())
+        pending.push(Pending { serial: s2, idx: i, kind: 1 })
+        i += 1
+    }
+    send_bytes(mut conn, batch.view_of(), status_deadline) catch {
+        drac.Error { .. } => return Option.None,
+    }
+    let status_done_count: u64 = 0
+    let ranked = Vec.new<Ranked>()
+    let have_ranked = false
+    let waiting_idx: u64 = 0
+    let have_waiting = false
+    let wait_deadline = status_deadline
+    while true {
+        if have_ranked {
+            if std.sys.Clock.now() >= overall_deadline {
+                return .None
+            }
+            match pick_winner(ranked, meta_done, metas) {
+                .Found(idx) => {
+                    let data = metas.replace(idx, empty_media()) catch {
+                        std.NotFound { .. } => return Option.None,
+                    }
+                    data.player_name = Option.Some(extract_player_name(players[idx]))
+                    return Option.Some(data)
+                }
+                .Nothing => return .None,
+                .Waiting(idx) => {
+                    if !have_waiting || waiting_idx != idx {
+                        waiting_idx = idx
+                        have_waiting = true
+                        wait_deadline = std.sys.Clock.now() + CALL_TIMEOUT_NS
+                    }
+                }
+            }
+            if have_waiting && std.sys.Clock.now() >= wait_deadline {
+                let _ = meta_done.replace(waiting_idx, 1) catch {
+                    std.NotFound { .. } => 0,
+                }
+                have_waiting = false
+                continue
+            }
+        } else if std.sys.Clock.now() >= status_deadline {
+            ranked = build_ranked(players, status_done, ranks)
+            have_ranked = true
+            continue
+        }
+        let cur_deadline = if have_ranked { wait_deadline } else { status_deadline }
+        let reply = match read_next(mut conn, cur_deadline) {
+            .Got(reply) => reply,
+            .Skip => continue,
+            .Stop => {
+                if have_ranked {
+                    if have_waiting {
+                        let _ = meta_done.replace(waiting_idx, 1) catch {
+                            std.NotFound { .. } => 0,
+                        }
+                        have_waiting = false
+                        continue
+                    }
+                    return .None
+                }
+                ranked = build_ranked(players, status_done, ranks)
+                have_ranked = true
+                continue
+            }
+        }
+        if reply.mtype != 2 && reply.mtype != 3 {
+            continue
+        }
+        let j: u64 = 0
+        let matched = false
+        while j < pending.len() {
+            if pending[j].serial == reply.reply_serial && pending[j].serial != 0 {
+                matched = true
+                let idx = pending[j].idx
+                let kind = pending[j].kind
+                let _ = pending.replace(j, Pending { serial: 0, idx: 0, kind: 0 }) catch {
+                    std.NotFound { .. } => Pending { serial: 0, idx: 0, kind: 0 },
+                }
+                if kind == 0 {
+                    if status_done[idx] == 0 {
+                        let _ = status_done.replace(idx, 1) catch {
+                            std.NotFound { .. } => 0,
+                        }
+                        status_done_count += 1
+                        if reply.mtype == 2 {
+                            let st_opt: Option<str> = try {
+                                Option.Some(parse_status_reply(reply)?)
+                            } catch {
+                                drac.Error { .. } => Option.None,
+                            }
+                            if st_opt is .Some(st) {
+                                let rank: i32 = if st == "Playing" {
+                                    0
+                                } else if st == "Paused" {
+                                    1
+                                } else {
+                                    2
+                                }
+                                let _ = ranks.replace(idx, rank) catch {
+                                    std.NotFound { .. } => -1,
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if meta_done[idx] == 0 {
+                        let _ = meta_done.replace(idx, 1) catch {
+                            std.NotFound { .. } => 0,
+                        }
+                        if reply.mtype == 2 {
+                            let md = parse_metadata_reply(reply) catch {
+                                drac.Error { .. } => empty_media(),
+                            }
+                            if md.title.is_some() {
+                                let _ = metas.replace(idx, md) catch {
+                                    std.NotFound { .. } => empty_media(),
+                                }
+                            }
+                        }
+                    }
+                }
+                break
+            }
+            j += 1
+        }
+        if !matched {
+            continue
+        }
+        if !have_ranked && status_done_count == n {
+            ranked = build_ranked(players, status_done, ranks)
+            have_ranked = true
+        }
+    }
+    return Option.None
+}
+
+/// The now-playing track, from the players the bus names.
+pub fn finish(move s: Session) -> MediaData needs { std.sys.Clock, std.os.Libc } fails { drac.Error } {
+    let Session { conn, deadline } = move s
+    defer conn_close(move conn)
+    let players = list_players(read_names(mut conn, deadline)?)?
+    let overall = std.sys.Clock.now() + OVERALL_TIMEOUT_NS
+    match query_players(mut conn, players, overall) {
+        .Some(data) => data,
+        .None => fail drac.Error.new(.NotFound, "No responsive MPRIS player has media metadata"),
+    }
+}

@@ -1,0 +1,453 @@
+/// Collects what a run needs, and flattens it to key-value text.
+namespace draconis.info
+
+@derive(Show)
+pub struct SystemInfo {
+    pub date: drac.Readout<str> = .Skipped
+    pub host: drac.Readout<str> = .Skipped
+    pub kernel: drac.Readout<str> = .Skipped
+    pub os: drac.Readout<drac.OsInfo> = .Skipped
+    pub memory: drac.Readout<drac.Usage> = .Skipped
+    pub desktop: drac.Readout<str> = .Skipped
+    pub window_manager: drac.Readout<str> = .Skipped
+    pub disk: drac.Readout<drac.Usage> = .Skipped
+    pub shell: drac.Readout<str> = .Skipped
+    pub cpu: drac.Readout<str> = .Skipped
+    pub cores: drac.Readout<drac.CpuCores> = .Skipped
+    pub gpu: drac.Readout<str> = .Skipped
+    pub uptime: drac.Readout<u64> = .Skipped
+    pub packages: drac.Readout<u64> = .Skipped
+    /// Sorted by id.
+    pub readings: Vec<drac.Reading> = []
+}
+
+// Selection bits, matching the C++ CompactField values.
+priv const F_DATE: u32 = 1
+priv const F_HOST: u32 = 2
+priv const F_OS: u32 = 4
+priv const F_OS_NAME: u32 = 8
+priv const F_OS_VERSION: u32 = 16
+priv const F_OS_ID: u32 = 32
+priv const F_KERNEL: u32 = 64
+priv const F_CPU: u32 = 128
+priv const F_CORES_PHYSICAL: u32 = 256
+priv const F_CORES_LOGICAL: u32 = 512
+priv const F_GPU: u32 = 1024
+priv const F_RAM: u32 = 2048
+priv const F_MEM_USED: u32 = 4096
+priv const F_MEM_TOTAL: u32 = 8192
+priv const F_DISK: u32 = 16384
+priv const F_DISK_USED: u32 = 32768
+priv const F_DISK_TOTAL: u32 = 65536
+priv const F_UPTIME: u32 = 131072
+priv const F_UPTIME_SECONDS: u32 = 262144
+priv const F_SHELL: u32 = 524288
+priv const F_DE: u32 = 1048576
+priv const F_WM: u32 = 2097152
+priv const F_PACKAGES: u32 = 4194304
+
+
+priv fn key_eq(key: str, lit: str, ci: bool) -> bool {
+    if ci { std.text.eq_ignore_ascii_case(key, lit) } else { key == lit }
+}
+
+/// The bit for `key` (lowercased when `ci`); `0` when it names no core field.
+priv fn compact_bit(key: str, ci: bool) -> u32 {
+    if key_eq(key, "date", ci) { return F_DATE }
+    if key_eq(key, "host", ci) { return F_HOST }
+    if key_eq(key, "os", ci) { return F_OS }
+    if key_eq(key, "os_name", ci) { return F_OS_NAME }
+    if key_eq(key, "os_version", ci) { return F_OS_VERSION }
+    if key_eq(key, "os_id", ci) { return F_OS_ID }
+    if key_eq(key, "kernel", ci) { return F_KERNEL }
+    if key_eq(key, "cpu", ci) { return F_CPU }
+    if key_eq(key, "cpu_cores_physical", ci) { return F_CORES_PHYSICAL }
+    if key_eq(key, "cpu_cores_logical", ci) { return F_CORES_LOGICAL }
+    if key_eq(key, "gpu", ci) { return F_GPU }
+    if key_eq(key, "ram", ci) { return F_RAM }
+    if key_eq(key, "memory_used_bytes", ci) { return F_MEM_USED }
+    if key_eq(key, "memory_total_bytes", ci) { return F_MEM_TOTAL }
+    if key_eq(key, "disk", ci) { return F_DISK }
+    if key_eq(key, "disk_used_bytes", ci) { return F_DISK_USED }
+    if key_eq(key, "disk_total_bytes", ci) { return F_DISK_TOTAL }
+    if key_eq(key, "uptime", ci) { return F_UPTIME }
+    if key_eq(key, "uptime_seconds", ci) { return F_UPTIME_SECONDS }
+    if key_eq(key, "shell", ci) { return F_SHELL }
+    if key_eq(key, "de", ci) { return F_DE }
+    if key_eq(key, "wm", ci) { return F_WM }
+    if key_eq(key, "package", ci) || key_eq(key, "packages", ci) { return F_PACKAGES }
+    0
+}
+
+priv fn parse_compact(template: str, mut fields: u32, mut plugin_keys: Vec<str>) {
+    let n = template.len()
+    let pos: u64 = 0
+    while pos < n {
+        let open = std.text.find_byte_in(template, pos, n, '{')
+        if open >= n { break }
+        let close = std.text.find_byte_in(template, open + 1, n, '}')
+        if close >= n { break }
+        let key = template[open + 1..close]
+        if key.starts_with("plugin_") || key == "weather" || key == "playing" {
+            plugin_keys.push(key.clone())
+        }
+        fields |= compact_bit(key, false)
+        pos = close + 1
+    }
+}
+
+priv fn parse_layout(cfg: draconis.config.Config, mut fields: u32, mut plugin_keys: Vec<str>) {
+    for group in cfg.layout {
+        for row in group.rows {
+            if row.key.starts_with("plugin.") {
+                plugin_keys.push(row.key.clone())
+                continue
+            }
+            let bit = compact_bit(row.key, true)
+            fields |= bit
+            if std.text.eq_ignore_ascii_case(row.key, "de") {
+                fields |= F_WM
+            }
+        }
+    }
+    // Linux row icons depend on the distro even without an OS row.
+    if std.os.target() is .Linux {
+        fields |= F_OS_ID
+    }
+}
+
+/// Whether a selection key asks for the provider `id`.
+priv fn matches_provider(keys: [str], id: str) -> bool {
+    for key in keys {
+        if (key == "weather" && id == "weather") || (key == "playing" && id == "now_playing") {
+            return true
+        }
+        if key.starts_with("plugin.") {
+            let k = key[7..]
+            if k == id { return true }
+            if k.starts_with(id) && k.len() > id.len() && k.byte(id.len()) == '.' { return true }
+        }
+        if key.starts_with("plugin_") {
+            let k = key[7..]
+            if k.starts_with(id) && k.len() > id.len() && k.byte(id.len()) == '_' { return true }
+        }
+    }
+    false
+}
+
+/// `(TM)` and `(R)` as their Unicode symbols.
+priv fn replace_trademarks(s: str) -> str {
+    let has_tm = s.contains("(TM)")
+    let has_r = s.contains("(R)")
+    if !has_tm && !has_r {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    let i: u64 = 0
+    while i < n {
+        if i + 4 <= n && s.byte(i) == '(' && s.byte(i + 1) == 'T' && s.byte(i + 2) == 'M' && s.byte(i + 3) == ')' {
+            out.push_str("™")
+            i += 4
+        } else if i + 3 <= n && s.byte(i) == '(' && s.byte(i + 1) == 'R' && s.byte(i + 2) == ')' {
+            out.push_str("®")
+            i += 3
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn readout<T>(move r: Result<T, drac.Error>) -> drac.Readout<T> {
+    match r {
+        .Ok(v) => .Value(v),
+        .Err(e) => .Failed(e),
+    }
+}
+
+/// The machine's name, read once per boot.
+priv fn host(mut cache: drac.cache.Cache, boot: Option<str>) -> str needs { drac.Rt } fails { drac.Error } {
+    let .Some(b) = boot else { return drac.probe.os.host()? }
+    // Kept empty for a machine without a name.
+    if cache.get_stamped<str>("host", b) is .Some(known) {
+        if known == "" { fail drac.probe.os.unnamed_host() }
+        return known
+    }
+    let name = drac.probe.os.host() catch { e => {
+        if e.message == drac.probe.os.unnamed_host().message { cache.put_stamped<str>("host", b, "") }
+        fail e
+    } }
+    cache.put_stamped<str>("host", b, name)
+    name
+}
+
+/// The graphics card, looked up once per boot, and only anew when the boot brought other hardware.
+priv fn gpu(mut cache: drac.cache.Cache, boot: Option<str>) -> str needs { drac.Rt } fails { drac.Error } {
+    let .Some(b) = boot else { return drac.probe.gpu.model(.None)? }
+    if cache.get_stamped<str>("gpu", b) is .Some(known) { return known }
+    let devices = drac.probe.gpu.devices()
+    let hardware: Option<str> = if devices is .Some(list) { drac.probe.gpu.hardware_mark(list) } else { Option.None }
+    if hardware is .Some(h) && cache.get_stamped<str>("gpu_of", h) is .Some(known) {
+        cache.put_stamped<str>("gpu", b, known)
+        return known
+    }
+    let name = drac.probe.gpu.model(devices)?
+    cache.put_stamped<str>("gpu", b, name)
+    if hardware is .Some(h) { cache.put_stamped<str>("gpu_of", h, name) }
+    name
+}
+
+/// The core counts, taken again after a reboot or when a CPU is switched off or on.
+priv fn cores(mut cache: drac.cache.Cache, boot: Option<str>) -> drac.CpuCores needs { drac.Rt } fails { drac.Error } {
+    let .Some(b) = boot else { return drac.probe.os.cpu_cores()? }
+    // Which CPUs this program may use is quick to ask, and shows every online one unless it's confined.
+    let usable = drac.probe.os.usable_cpus()
+    if usable is .Some(u) && cache.get_stamped<drac.CpuCores>("cores", "$b ${u.mask}") is .Some(known) { return known }
+    let online = drac.probe.os.online_cpus()
+    if online is .Some(list) && cache.get_stamped<drac.CpuCores>("cores_of", "$b $list") is .Some(known) { return known }
+    let counted = drac.probe.os.cpu_cores()?
+    if usable is .Some(u) && u.count == counted.logical {
+        cache.put_stamped<drac.CpuCores>("cores", "$b ${u.mask}", counted)
+    } else if online is .Some(list) {
+        cache.put_stamped<drac.CpuCores>("cores_of", "$b $list", counted)
+    }
+    counted
+}
+
+/// The probes `fields` asks for; `collect_all` asks for every one.
+priv fn collect_core(mut cache: drac.cache.Cache, mut info: SystemInfo, cfg: draconis.config.Config, fields: u32, collect_all: bool) needs { drac.Rt } {
+    let hardware = collect_all || (fields & (F_HOST | F_GPU | F_CORES_PHYSICAL | F_CORES_LOGICAL)) != 0
+    let boot: Option<str> = if hardware && !cache.ignore { drac.probe.os.boot_mark() } else { .None }
+
+    if collect_all || (fields & F_DE) != 0 {
+        let r: Result<str, drac.Error> = try drac.probe.os.desktop()
+        info.desktop = readout(move r)
+    }
+    if collect_all || (fields & F_WM) != 0 {
+        let r: Result<str, drac.Error> = try drac.display.window_manager()
+        info.window_manager = readout(move r)
+    }
+    if collect_all || (fields & (F_OS | F_OS_NAME | F_OS_VERSION | F_OS_ID)) != 0 {
+        let r: Result<drac.OsInfo, drac.Error> = try drac.probe.os.os_info()
+        info.os = readout(move r)
+    }
+    if collect_all || (fields & F_KERNEL) != 0 {
+        let r: Result<str, drac.Error> = try drac.probe.os.kernel()
+        info.kernel = readout(move r)
+    }
+    if collect_all || (fields & F_HOST) != 0 {
+        info.host = readout(try host(mut cache, boot))
+    }
+    if collect_all || (fields & F_CPU) != 0 {
+        let r: Result<str, drac.Error> = try drac.probe.os.cpu_model()
+        match r {
+            .Ok(v) => info.cpu = .Value(replace_trademarks(v)),
+            .Err(e) => info.cpu = .Failed(e),
+        }
+    }
+    if collect_all || (fields & (F_CORES_PHYSICAL | F_CORES_LOGICAL)) != 0 {
+        info.cores = readout(try cores(mut cache, boot))
+    }
+    if collect_all || (fields & F_GPU) != 0 {
+        info.gpu = readout(try gpu(mut cache, boot))
+    }
+    if collect_all || (fields & F_SHELL) != 0 {
+        let r: Result<str, drac.Error> = try drac.probe.os.shell()
+        info.shell = readout(move r)
+    }
+    if collect_all || (fields & (F_RAM | F_MEM_USED | F_MEM_TOTAL)) != 0 {
+        let r: Result<drac.Usage, drac.Error> = try drac.probe.os.memory()
+        info.memory = readout(move r)
+    }
+    if collect_all || (fields & (F_DISK | F_DISK_USED | F_DISK_TOTAL)) != 0 {
+        let r: Result<drac.Usage, drac.Error> = try drac.probe.disk.usage()
+        info.disk = readout(move r)
+    }
+    if collect_all || (fields & (F_UPTIME | F_UPTIME_SECONDS)) != 0 {
+        let r: Result<u64, drac.Error> = try drac.probe.os.uptime()
+        info.uptime = readout(move r)
+    }
+    if collect_all || (fields & F_DATE) != 0 {
+        let r: Result<str, drac.Error> = try drac.probe.os.date()
+        info.date = readout(move r)
+    }
+
+    if (collect_all || (fields & F_PACKAGES) != 0) && cfg.packages.len() > 0 {
+        let r: Result<u64, drac.Error> = try drac.packages.total(mut cache, cfg.packages)
+        info.packages = readout(move r)
+    }
+}
+
+/// Whether a run shows plugin data, and so needs them found and loaded.
+pub fn needs_plugins(cfg: draconis.config.Config, template: str, full: bool) -> bool {
+    if !cfg.plugins_enabled { return false }
+    if full || (template.len() == 0 && cfg.layout.len() == 0) { return true }
+    let fields: u32 = 0
+    let plugin_keys: Vec<str> = []
+    if template.len() > 0 { parse_compact(template, mut fields, mut plugin_keys) } else { parse_layout(cfg, mut fields, mut plugin_keys) }
+    plugin_keys.len() > 0
+}
+
+/// Collects for the box layout, for `template` when it isn't empty, or everything when `full`.
+pub fn collect(mut cache: drac.cache.Cache, mut plugins: drac.host.Manager, cfg: draconis.config.Config, template: str, full: bool) -> SystemInfo needs { drac.Rt } {
+    let collect_all = full || (template.len() == 0 && cfg.layout.len() == 0)
+    let fields: u32 = 0
+    let plugin_keys: Vec<str> = []
+    if template.len() > 0 {
+        parse_compact(template, mut fields, mut plugin_keys)
+    } else {
+        parse_layout(cfg, mut fields, mut plugin_keys)
+    }
+
+    let info = SystemInfo {}
+    let with_plugins = cfg.plugins_enabled && (collect_all || plugin_keys.len() > 0)
+    if with_plugins {
+        plugins.load_of_type(.InfoProvider, mut cache) { id => collect_all || matches_provider(plugin_keys, id) }
+        plugins.begin_collect() { id => collect_all || matches_provider(plugin_keys, id) }
+    }
+    collect_core(mut cache, mut info, cfg, fields, collect_all)
+    if with_plugins {
+        info.readings = plugins.collect(mut cache) { id => collect_all || matches_provider(plugin_keys, id) }
+    }
+    cache.flush()
+    info
+}
+
+priv fn u64_text(n: u64) -> str {
+    let out = std.text.with_capacity(24)
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn push_pair(mut out: Vec<drac.Pair>, key: str, move value: str) {
+    out.push(drac.Pair { key: key.clone(), value })
+}
+
+/// Every readout that has a value, as sorted key-value text (`cpu`, `memory_used_bytes`, ...).
+pub fn to_map(info: SystemInfo) -> Vec<drac.Pair> {
+    let out: Vec<drac.Pair> = Vec.with_capacity(40)
+
+    match info.date {
+        .Value(v) => push_pair(mut out, "date", v.clone()),
+        _ => {},
+    }
+    match info.host {
+        .Value(v) => push_pair(mut out, "host", v.clone()),
+        _ => {},
+    }
+    match info.kernel {
+        .Value(v) => push_pair(mut out, "kernel", v.clone()),
+        _ => {},
+    }
+    match info.shell {
+        .Value(v) => push_pair(mut out, "shell", v.clone()),
+        _ => {},
+    }
+    match info.cpu {
+        .Value(v) => push_pair(mut out, "cpu", v.clone()),
+        _ => {},
+    }
+    match info.cores {
+        .Value(c) => {
+            push_pair(mut out, "cpu_cores_physical", u64_text(c.physical))
+            push_pair(mut out, "cpu_cores_logical", u64_text(c.logical))
+        },
+        _ => {},
+    }
+    match info.gpu {
+        .Value(v) => push_pair(mut out, "gpu", v.clone()),
+        _ => {},
+    }
+    match info.desktop {
+        .Value(v) => push_pair(mut out, "de", v.clone()),
+        _ => {},
+    }
+    match info.window_manager {
+        .Value(v) => push_pair(mut out, "wm", v.clone()),
+        _ => {},
+    }
+    match info.os {
+        .Value(o) => {
+            push_pair(mut out, "os", o.full_name())
+            push_pair(mut out, "os_name", o.name.clone())
+            push_pair(mut out, "os_version", o.version.clone())
+            if o.id.len() > 0 {
+                push_pair(mut out, "os_id", o.id.clone())
+            }
+        },
+        _ => {},
+    }
+    match info.memory {
+        .Value(m) => {
+            let ram = std.text.with_capacity(32)
+            std.text.push(mut ram, drac.fmt.gib(m.used))
+            std.text.push_byte(mut ram, '/')
+            std.text.push(mut ram, drac.fmt.gib(m.total))
+            push_pair(mut out, "ram", ram)
+            push_pair(mut out, "memory_used_bytes", u64_text(m.used))
+            push_pair(mut out, "memory_total_bytes", u64_text(m.total))
+        },
+        _ => {},
+    }
+    match info.disk {
+        .Value(d) => {
+            let disk = std.text.with_capacity(32)
+            std.text.push(mut disk, drac.fmt.gib(d.used))
+            std.text.push_byte(mut disk, '/')
+            std.text.push(mut disk, drac.fmt.gib(d.total))
+            push_pair(mut out, "disk", disk)
+            push_pair(mut out, "disk_used_bytes", u64_text(d.used))
+            push_pair(mut out, "disk_total_bytes", u64_text(d.total))
+        },
+        _ => {},
+    }
+    match info.uptime {
+        .Value(secs) => {
+            push_pair(mut out, "uptime", drac.fmt.duration(secs))
+            push_pair(mut out, "uptime_seconds", u64_text(secs))
+        },
+        _ => {},
+    }
+    match info.packages {
+        .Value(n) => {
+            if n > 0 {
+                push_pair(mut out, "packages", u64_text(n))
+            }
+        },
+        _ => {},
+    }
+
+    for r in info.readings {
+        match r.fields {
+            .Some(fields) => {
+                for entry in fields {
+                    let key = std.text.with_capacity(8 + r.id.len() + entry.key.len())
+                    std.text.push(mut key, "plugin_")
+                    std.text.push(mut key, r.id)
+                    std.text.push_byte(mut key, '_')
+                    std.text.push(mut key, entry.key)
+                    push_pair(mut out, key, drac.fmt.field(entry.value))
+                }
+            },
+            .None => {},
+        }
+    }
+    for r in info.readings {
+        if r.id == "weather" {
+            match r.value {
+                .Some(v) => push_pair(mut out, "weather", v.clone()),
+                .None => {},
+            }
+        } else if r.id == "now_playing" {
+            match r.value {
+                .Some(v) => push_pair(mut out, "playing", v.clone()),
+                .None => {},
+            }
+        }
+    }
+
+    out.sort_by({ (a: drac.Pair, b: drac.Pair) -> std.Ordering => std.text.cmp(a.key, b.key) })
+    out
+}

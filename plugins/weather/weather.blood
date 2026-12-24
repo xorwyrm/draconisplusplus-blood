@@ -1,0 +1,619 @@
+/// The `weather` info provider.
+namespace weather
+
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    OpenMeteo
+    MetNo
+    OpenWeatherMap
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum UnitSystem {
+    Metric
+    Imperial
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Coords {
+    pub lat: f64
+    pub lon: f64
+}
+
+@derive(Show, std.Json)
+pub struct WeatherData {
+    pub temperature: Option<f64>
+    pub description: Option<str>
+    pub location: Option<str>
+    pub units: UnitSystem
+}
+
+@derive(Show)
+pub struct WeatherConfig {
+    pub enabled: bool
+    pub provider: Provider
+    pub units: UnitSystem
+    pub coords: Option<Coords>
+    pub city: Option<str>
+    pub api_key: Option<str>
+}
+
+priv fn wc_provider_code(p: Provider) -> u64 {
+    match p {
+        .OpenMeteo => 0,
+        .MetNo => 1,
+        .OpenWeatherMap => 2,
+    }
+}
+
+priv fn wc_units_code(u: UnitSystem) -> u64 {
+    match u {
+        .Metric => 0,
+        .Imperial => 1,
+    }
+}
+
+/// The stable cache key for `cfg`; credentials are not part of it.
+priv fn cache_identity(cfg: WeatherConfig) -> str {
+    let identity = std.text.with_capacity(64)
+    std.text.push(mut identity, "v2|")
+    std.text.push_u64(mut identity, wc_provider_code(cfg.provider))
+    std.text.push_byte(mut identity, '|')
+    std.text.push_u64(mut identity, wc_units_code(cfg.units))
+    std.text.push_byte(mut identity, '|')
+    if cfg.city is .Some(city) {
+        std.text.push(mut identity, city)
+    }
+    std.text.push_byte(mut identity, '|')
+    if cfg.coords is .Some(c) {
+        std.text.push_f64_shortest_compact(mut identity, c.lat)
+        std.text.push_byte(mut identity, ',')
+        std.text.push_f64_shortest_compact(mut identity, c.lon)
+    }
+    let hash: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < identity.len() {
+        hash ^= identity.byte(i).to_u64()
+        hash = std.u64.wrapping_mul(hash, 1099511628211)
+        i += 1
+    }
+    let out = std.text.with_capacity(27)
+    std.text.push(mut out, "weather_v2_")
+    std.text.push_hex_u64(mut out, hash, 16)
+    out
+}
+
+priv fn wc_join(base: str, child: str) -> str {
+    if base.len() == 0 {
+        return child.clone()
+    }
+    let out = std.text.with_capacity(base.len() + child.len() + 1)
+    std.text.push(mut out, base)
+    if !base.ends_with("/") {
+        std.text.push_byte(mut out, '/')
+    }
+    std.text.push(mut out, child)
+    out
+}
+
+priv fn wc_parent_dir(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            let v: view str = p[0..i]
+            return v.to_owned()
+        }
+    }
+    "."
+}
+
+priv fn wc_default_config_text() -> str {
+    r#"# Weather Plugin Configuration
+# Enable or disable the weather plugin
+enabled = false
+
+# Weather provider: "openmeteo", "metno", or "openweathermap"
+# - openmeteo: Free, no API key required, coordinates only
+# - metno: Free, no API key required, coordinates only
+# - openweathermap: Requires API key, supports city names
+provider = "openmeteo"
+
+# Temperature units: "metric" (Celsius) or "imperial" (Fahrenheit)
+units = "metric"
+
+# Location - either coordinates or city name
+# For coordinates (required for openmeteo and metno):
+# [coords]
+# lat = 40.7128
+# lon = -74.0060
+
+# For city name (openweathermap only):
+# location = "New York, NY"
+
+# API key (required for openweathermap)
+# Get a free key at: https://openweathermap.org/api
+# api_key = "your_api_key_here"
+"#
+}
+
+priv fn wc_disabled_config() -> WeatherConfig {
+    WeatherConfig {
+        enabled: false,
+        provider: .OpenMeteo,
+        units: .Metric,
+        coords: .None,
+        city: .None,
+        api_key: .None,
+    }
+}
+
+priv fn wc_toml_f64(v: toml.Value) -> Option<f64> {
+    if v is toml.Value.Float { v: f } {
+        return .Some(f)
+    }
+    if v is toml.Value.Int { v: n } {
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+priv fn wc_parse_coords_table(entries: Vec<toml.Entry>) -> Option<Coords> {
+    let lat: f64 = 0.0
+    let lon: f64 = 0.0
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].key
+        if key == "lat" {
+            let parsed = wc_toml_f64(entries[i].value)
+            match parsed {
+                .Some(v) => lat = v,
+                .None => return .None,
+            }
+        } else if key == "lon" {
+            let parsed = wc_toml_f64(entries[i].value)
+            match parsed {
+                .Some(v) => lon = v,
+                .None => return .None,
+            }
+        }
+        i += 1
+    }
+    .Some(Coords { lat, lon })
+}
+
+priv fn wc_parse_weather_table(entries: Vec<toml.Entry>) -> Option<WeatherConfig> needs { std.Log } {
+    let enabled = false
+    let provider_s = ""
+    let units_s = ""
+    let location_s = ""
+    let lat: f64 = 0.0
+    let lon: f64 = 0.0
+    let api_key_s = ""
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].key
+        if key == "enabled" {
+            if entries[i].value is toml.Value.Bool { v: b } {
+                enabled = b
+            } else {
+                return .None
+            }
+        } else if key == "provider" {
+            if entries[i].value is toml.Value.Str { v: s } {
+                provider_s = s.clone()
+            } else {
+                return .None
+            }
+        } else if key == "units" {
+            if entries[i].value is toml.Value.Str { v: s } {
+                units_s = s.clone()
+            } else {
+                return .None
+            }
+        } else if key == "location" {
+            if entries[i].value is toml.Value.Str { v: s } {
+                location_s = s.clone()
+            } else {
+                return .None
+            }
+        } else if key == "api_key" {
+            if entries[i].value is toml.Value.Str { v: s } {
+                api_key_s = s.clone()
+            } else {
+                return .None
+            }
+        } else if key == "coords" {
+            if entries[i].value is toml.Value.Table { entries: ce } {
+                let c = match wc_parse_coords_table(ce) {
+                    .Some(c) => c,
+                    .None => return .None,
+                }
+                lat = c.lat
+                lon = c.lon
+            } else {
+                return .None
+            }
+        }
+        i += 1
+    }
+
+    let cfg = wc_disabled_config()
+    cfg.enabled = enabled
+    if !enabled {
+        return .Some(cfg)
+    }
+
+    let provider_str = if provider_s.is_empty() { "openmeteo" } else { provider_s }
+    if provider_str == "openmeteo" {
+        cfg.provider = .OpenMeteo
+    } else if provider_str == "metno" {
+        cfg.provider = .MetNo
+    } else if provider_str == "openweathermap" {
+        cfg.provider = .OpenWeatherMap
+    } else {
+        std.Log.log(.Warn, "parseTomlConfig", "Unknown weather provider '${provider_str}', defaulting to openmeteo")
+        cfg.provider = .OpenMeteo
+    }
+
+    let units_str = if units_s.is_empty() { "metric" } else { units_s }
+    cfg.units = if units_str == "imperial" { .Imperial } else { .Metric }
+
+    if !location_s.is_empty() {
+        cfg.city = .Some(location_s)
+    } else if lat != 0.0 || lon != 0.0 {
+        cfg.coords = .Some(Coords { lat, lon })
+    }
+
+    if !api_key_s.is_empty() {
+        cfg.api_key = .Some(api_key_s)
+    }
+    .Some(cfg)
+}
+
+priv fn wc_toml_error_text(e: toml.Error) -> str {
+    let out = std.text.with_capacity(64)
+    std.text.push_u64(mut out, e.line)
+    std.text.push_byte(mut out, ':')
+    std.text.push_u64(mut out, e.col)
+    std.text.push(mut out, ": ")
+    std.text.push(mut out, e.msg)
+    out
+}
+
+priv fn wc_parse_toml_weather(text: str) -> (Option<WeatherConfig>, str) needs { std.Log } {
+    let root: Option<toml.Value> = try {
+        Option.Some(toml.parse(text)?)
+    } catch {
+        e => {
+            return (.None, wc_toml_error_text(e))
+        },
+    }
+    if root is .Some(toml.Value.Table { entries }) {
+        match wc_parse_weather_table(entries) {
+            .Some(cfg) => return (.Some(cfg), ""),
+            .None => return (.None, "invalid field type"),
+        }
+    }
+    (.None, "expected table")
+}
+
+priv fn wc_resolve_config(settings: str, cfg_dir: str) -> WeatherConfig needs { std.sys.Fs, std.Log } {
+    if std.Log.enabled(.Debug, "initialize") {
+        std.Log.log(.Debug, "initialize", "Weather plugin initializing...")
+        std.Log.log(.Debug, "initialize", "Weather plugin config dir: $cfg_dir")
+    }
+    if settings.len() > 0 {
+        if std.Log.enabled(.Debug, "setConfig") {
+            std.Log.log(.Debug, "setConfig", "Weather plugin: received runtime config (${settings.len()} bytes)")
+        }
+        if std.Log.enabled(.Debug, "initialize") {
+            std.Log.log(.Debug, "initialize", "Weather plugin: parsing runtime config")
+        }
+        let (cfg_opt, detail) = wc_parse_toml_weather(settings)
+        match cfg_opt {
+            .Some(cfg) => {
+                if std.Log.enabled(.Debug, "initialize") {
+                    std.Log.log(.Debug, "initialize", "Weather plugin config loaded from runtime: enabled=${cfg.enabled}")
+                }
+                return cfg
+            },
+            .None => {
+                std.Log.log(.Warn, "initialize", "Failed to parse runtime config: ${detail}")
+            },
+        }
+    }
+    let cfg = wc_load_config_files(cfg_dir)
+    if std.Log.enabled(.Debug, "initialize") {
+        std.Log.log(.Debug, "initialize", "Weather plugin config loaded from filesystem: enabled=${cfg.enabled}")
+    }
+    cfg
+}
+
+priv fn wc_load_config_files(cfg_dir: str) -> WeatherConfig needs { std.sys.Fs, std.Log } {
+    let weather_path = wc_join(cfg_dir, "weather.toml")
+    let weather_text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(weather_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    if weather_text is .Some(text) {
+        let (cfg_opt, detail) = wc_parse_toml_weather(text)
+        match cfg_opt {
+            .Some(cfg) => {
+                if std.Log.enabled(.Debug, "loadConfig") {
+                    std.Log.log(.Debug, "loadConfig", "Weather config loaded from ${weather_path}")
+                }
+                return cfg
+            },
+            .None => {
+                std.Log.log(.Warn, "loadConfig", "Failed to parse ${weather_path}: ${detail}")
+            },
+        }
+    }
+
+    let main_path = wc_join(wc_parent_dir(cfg_dir), "config.toml")
+    let main_text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(main_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    if main_text is .Some(text) {
+        let main_syntax_failed = false
+        let root: Option<toml.Value> = try {
+            Option.Some(toml.parse(text)?)
+        } catch {
+            e => {
+                std.Log.log(.Warn, "loadConfig", "Failed to parse main config ${main_path}: ${wc_toml_error_text(e)}")
+                main_syntax_failed = true
+                Option.None
+            },
+        }
+        let main_ok = root is .Some(toml.Value.Table { .. })
+        let weather_cfg: Option<WeatherConfig> = .None
+        if root is .Some(toml.Value.Table { entries: re }) {
+            let found_plugins = false
+            let i: u64 = 0
+            while i < re.len() {
+                if re[i].key == "plugins" {
+                    found_plugins = true
+                    if re[i].value is toml.Value.Table { entries: pe } {
+                        let found_weather = false
+                        let j: u64 = 0
+                        while j < pe.len() {
+                            if pe[j].key == "weather" {
+                                found_weather = true
+                                if pe[j].value is toml.Value.Table { entries: we } {
+                                    match wc_parse_weather_table(we) {
+                                        .Some(cfg) => weather_cfg = .Some(cfg),
+                                        .None => main_ok = false,
+                                    }
+                                } else {
+                                    main_ok = false
+                                }
+                            }
+                            j += 1
+                        }
+                        if !found_weather {
+                            weather_cfg = .Some(wc_disabled_config())
+                        }
+                    } else {
+                        main_ok = false
+                    }
+                }
+                i += 1
+            }
+            if !found_plugins {
+                weather_cfg = .Some(wc_disabled_config())
+            }
+        }
+        if !main_ok && !main_syntax_failed {
+            std.Log.log(.Warn, "loadConfig", "Failed to parse main config ${main_path}: invalid field type")
+        } else if main_ok && weather_cfg is .Some(cfg) {
+            if cfg.enabled {
+                if std.Log.enabled(.Debug, "loadConfig") {
+                    std.Log.log(.Debug, "loadConfig", "Weather config loaded from ${main_path} [plugins.weather]")
+                }
+                return cfg
+            }
+        }
+    }
+
+    std.sys.Fs.make_dir_all(cfg_dir) ?? ()
+    let default_text = wc_default_config_text()
+    let default_bytes: [u8] = default_text
+    std.sys.Fs.write_atomic(weather_path, default_bytes) ?? ()
+    wc_disabled_config()
+}
+
+priv fn wc_validate_provider(cfg: WeatherConfig) -> Option<str> {
+    match cfg.provider {
+        .OpenMeteo => {
+            if cfg.coords is .None {
+                return .Some("OpenMeteo requires coordinates. Set [location] with lat and lon in weather.toml")
+            }
+        },
+        .MetNo => {
+            if cfg.coords is .None {
+                return .Some("Met.no requires coordinates. Set [location] with lat and lon in weather.toml")
+            }
+        },
+        .OpenWeatherMap => {
+            if cfg.api_key is .None {
+                return .Some("OpenWeatherMap requires an API key. Set api_key in weather.toml")
+            }
+            if cfg.coords is .None && cfg.city is .None {
+                return .Some("OpenWeatherMap requires a location. Set location in weather.toml")
+            }
+        },
+    }
+    .None
+}
+
+priv const ICON: str = "   "
+
+pub struct Plugin {
+    /// Settings compiled in, which count before any others.
+    compiled: Option<WeatherConfig> = .None
+    toml: str = ""
+    config: WeatherConfig
+    ctx: Option<drac.plugin.Context> = .None
+    ready: bool = false
+    data: Option<WeatherData> = .None
+    error: Option<str> = .None
+}
+
+pub fn Plugin.create() -> Plugin { Plugin { config: wc_disabled_config() } }
+pub fn Plugin.compile_in(mut p: Plugin, move settings: WeatherConfig) { p.compiled = .Some(settings) }
+pub fn Plugin.set_config(mut p: Plugin, toml: str) fails { drac.Error } { p.toml = toml.clone() }
+
+pub fn Plugin.initialize(mut p: Plugin, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) needs { std.sys.Fs, std.Log } fails { drac.Error } {
+    p.config = if p.compiled is .Some(settings) { settings.clone() } else { wc_resolve_config(p.toml, ctx.config_dir) }
+    p.ctx = .Some(ctx.clone())
+    if p.config.enabled {
+        if std.Log.enabled(.Debug, "initialize") { std.Log.log(.Debug, "initialize", "Weather plugin creating provider...") }
+        if wc_validate_provider(p.config) is .Some(problem) {
+            std.Log.log(.Warn, "initialize", "Weather plugin provider error: $problem")
+            p.error = .Some(problem)
+            p.config.enabled = false
+        } else {
+            if std.Log.enabled(.Debug, "initialize") { std.Log.log(.Debug, "initialize", "Weather plugin provider created successfully") }
+        }
+    }
+    if std.Log.enabled(.Debug, "initialize") { std.Log.log(.Debug, "initialize", "Weather plugin initialization complete") }
+    p.ready = true
+}
+
+pub fn Plugin.shutdown(mut p: Plugin) { p.ready = false }
+pub fn Plugin.is_ready(p: Plugin) -> bool { p.ready }
+pub fn Plugin.is_enabled(p: Plugin) -> bool { p.config.enabled }
+pub fn Plugin.provider_id(p: Plugin) -> str { "weather" }
+pub fn Plugin.display_icon(p: Plugin) -> str { ICON }
+pub fn Plugin.display_label(p: Plugin) -> str { "Weather" }
+pub fn Plugin.last_error(p: Plugin) -> Option<str> { p.error.clone() }
+
+pub fn Plugin.display_value(p: Plugin) -> str fails { drac.Error } {
+    if p.data is .Some(data) && data.temperature is .Some(t) {
+        let out = std.text.with_capacity(48)
+        let degrees = std.text.with_capacity(8)
+        std.text.push_f64_ties_even(mut degrees, t, 0)
+        out.push(if degrees == "-0" { "0" } else { degrees })
+        out.push("°")
+        out.push(if data.units is .Metric { "C" } else { "F" })
+        if data.description is .Some(d) {
+            out.push(", ")
+            out.push(d)
+        }
+        return out
+    }
+    fail drac.Error.new(.NotFound, "No weather data available")
+}
+
+pub fn Plugin.fields(p: Plugin) -> Vec<drac.FieldEntry> {
+    let fields: Vec<drac.FieldEntry> = Vec.with_capacity(4)
+    let .Some(data) = p.data else { return fields }
+    if data.description is .Some(d) { fields.push(drac.FieldEntry { key: "description", value: .Text(d.clone()) }) }
+    if data.location is .Some(l) { fields.push(drac.FieldEntry { key: "location", value: .Text(l.clone()) }) }
+    if data.temperature is .Some(t) { fields.push(drac.FieldEntry { key: "temperature", value: .Float(t) }) }
+    fields.push(drac.FieldEntry { key: "units", value: .Text(if data.units is .Metric { "metric" } else { "imperial" }) })
+    fields
+}
+
+priv fn decimal(x: f64) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, 9)
+    out
+}
+
+/// The settings in a `[plugins.weather]` table as Blood source, or `None` when it doesn't parse.
+pub fn settings_source(toml: str) -> Option<str> needs { std.Log } {
+    let .Some(w) = wc_parse_toml_weather(toml).0 else { return .None }
+    let at = if w.coords is .Some(c) { ".Some(weather.Coords { lat: ${decimal(c.lat)}, lon: ${decimal(c.lon)} })" } else { ".None" }
+    let city = drac.plugin.source_of(w.city)
+    let api_key = drac.plugin.source_of(w.api_key)
+    .Some("weather.WeatherConfig { enabled: ${w.enabled}, provider: ${drac.plugin.variant_of("${w.provider}")}, units: ${drac.plugin.variant_of("${w.units}")}, coords: $at, city: $city, api_key: $api_key }")
+}
+
+pub fn metadata() -> drac.PluginMeta {
+    drac.PluginMeta {
+        id: "weather",
+        name: "Weather",
+        version: "1.0.0",
+        author: "Draconis++ Team",
+        description: "Provides weather information from OpenMeteo, Met.no, or OpenWeatherMap",
+        kind: .InfoProvider,
+        needs_network: true,
+        needs_filesystem: false,
+        needs_admin: false,
+        needs_caching: true,
+        fields: ["description", "location", "temperature", "units"],
+    }
+}
+
+/// Shows the cached reading, or the last one while a new one is fetched in the background; fetches now
+/// when there's neither, or in the process started to do so.
+pub fn Plugin.collect_data(mut p: Plugin, mut cache: drac.cache.Cache) needs { drac.Rt } fails { drac.Error } {
+    let ctx = p.ctx ?? drac.plugin.Context.standard()
+    let key = cache_identity(p.config)
+    let fallback_key = "${key}_last"
+    let failure_key = "${key}_failed"
+    let refreshing_key = "${key}_refreshing"
+    let never = drac.cache.Policy { place: .Persistent, ttl_s: .None }
+    let fresh_policy = drac.cache.Policy { place: .Persistent, ttl_s: .Some(1800) }
+    let fallback_policy = drac.cache.Policy { place: .Persistent, ttl_s: .Some(21600) }
+    let failure_policy = drac.cache.Policy { place: .Persistent, ttl_s: .Some(120) }
+    let refreshing_policy = drac.cache.Policy { place: .Persistent, ttl_s: .Some(60) }
+
+    p.error = .None
+    if !ctx.refreshing {
+        if cache.get<WeatherData>(key, never) is .Some(fresh) {
+            p.data = .Some(fresh)
+            return
+        }
+    }
+
+    p.data = cache.get<WeatherData>(fallback_key, never)
+
+    if !ctx.refreshing && p.data is .Some(_) {
+        // A refresh is already running or failed recently: show what there is.
+        if (cache.get<bool>(refreshing_key, never) ?? false) || (cache.get<bool>(failure_key, never) ?? false) { return }
+        cache.put<bool>(refreshing_key, true, refreshing_policy)
+        if ctx.request_background_refresh("weather") {
+            if std.Log.enabled(.Debug, "collectData") {
+                std.Log.log(.Debug, "collectData", "Weather plugin: showing last known data while refreshing in the background")
+            }
+            return
+        }
+        cache.invalidate(refreshing_key)
+    }
+
+    if !ctx.refreshing && (cache.get<bool>(failure_key, never) ?? false) {
+        p.error = .Some("Weather provider failed recently; retrying later")
+        fail drac.Error.new(.ApiUnavailable, "Weather provider failed recently; retrying later")
+    }
+
+    let result: Result<WeatherData, drac.Error> = try wf_fetch(p.config.clone())
+    cache.invalidate(refreshing_key)
+    match result {
+        .Ok(data) => {
+            cache.put<WeatherData>(key, data, fresh_policy)
+            cache.put<WeatherData>(fallback_key, data, fallback_policy)
+            p.data = .Some(data.clone())
+        },
+        .Err(err) => {
+            cache.put<bool>(failure_key, true, failure_policy)
+            if p.data is .None {
+                p.error = .Some(err.message.clone())
+                fail err.clone()
+            }
+            if std.Log.enabled(.Debug, "collectData") {
+                std.Log.log(.Debug, "collectData", "Weather plugin: using last known data (${err.message})")
+            }
+        },
+    }
+}

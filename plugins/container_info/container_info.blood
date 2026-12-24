@@ -1,0 +1,110 @@
+/// The `container_info` info provider: local Docker, Podman, LXD and WSL container runtimes.
+namespace container_info
+
+priv const ICON: str = " 󰡨  "
+
+pub fn metadata() -> drac.PluginMeta {
+    drac.PluginMeta {
+        id: "container_info",
+        name: "Container Info",
+        version: "1.0.0",
+        author: "Bit",
+        description: "Reports local container runtime availability and container counts",
+        kind: .InfoProvider,
+        needs_network: false,
+        needs_filesystem: true,
+        needs_admin: false,
+        needs_caching: false,
+        fields: ["active", "runtimes", "total_containers", "total_running"],
+    }
+}
+
+pub struct Plugin {
+    config: ContainerInfoConfig
+    toml: str
+    data: ContainerInfoData
+    last_error: Option<str>
+    ready: bool
+}
+
+pub fn Plugin.create() -> Plugin {
+    Plugin {
+        config: ContainerInfoConfig { backends: default_backends() },
+        toml: "",
+        data: ContainerInfoData {},
+        last_error: .None,
+        ready: false,
+    }
+}
+
+pub fn Plugin.set_config(mut p: Plugin, toml: str) fails { drac.Error } {
+    if toml.len() > 0 {
+        p.toml = toml.clone()
+    }
+}
+
+pub fn Plugin.initialize(mut p: Plugin, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) needs { std.sys.Fs } fails { drac.Error } {
+    let config = if p.toml.len() > 0 {
+        load_config_from_toml(p.toml)?
+    } else {
+        load_config_from_filesystem(ctx.config_dir)?
+    }
+    if config.backends.len() == 0 {
+        fail drac.Error.new(.ConfigurationError, "container_info has no enabled backends")
+    }
+    p.config = config
+    p.ready = true
+}
+
+pub fn Plugin.shutdown(mut p: Plugin) { p.ready = false }
+pub fn Plugin.is_ready(p: Plugin) -> bool { p.ready }
+pub fn Plugin.is_enabled(p: Plugin) -> bool { true }
+pub fn Plugin.provider_id(p: Plugin) -> str { "container_info" }
+pub fn Plugin.display_icon(p: Plugin) -> str { ICON }
+pub fn Plugin.display_label(p: Plugin) -> str { "Containers" }
+pub fn Plugin.last_error(p: Plugin) -> Option<str> { p.last_error.clone() }
+
+pub fn Plugin.collect_data(mut p: Plugin, mut cache: drac.cache.Cache) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock, drac.libc.Sys } fails { drac.Error } {
+    p.data = collect_all_runtimes(p.config)
+    let diagnostics = runtime_diagnostics(p.data)
+    p.last_error = .None
+    if diagnostics.len() > 0 {
+        p.last_error = .Some(join_diagnostics(diagnostics))
+    }
+}
+
+pub fn Plugin.fields(p: Plugin) -> Vec<drac.FieldEntry> {
+    let runtimes = Vec.with_capacity(p.data.runtimes.len())
+    for runtime in p.data.runtimes {
+        let obj = Vec.with_capacity(9)
+        obj.push(drac.FieldEntry { key: "id", value: .Text(runtime.id.clone()) })
+        obj.push(drac.FieldEntry { key: "display_name", value: .Text(runtime.display_name.clone()) })
+        obj.push(drac.FieldEntry { key: "kind", value: .Text(runtime.kind.clone()) })
+        obj.push(drac.FieldEntry { key: "available", value: .Bool(runtime.available) })
+        obj.push(drac.FieldEntry { key: "active", value: .Bool(runtime.active) })
+        obj.push(drac.FieldEntry { key: "running", value: .UInt(runtime.running) })
+        obj.push(drac.FieldEntry { key: "total", value: .UInt(runtime.total) })
+        obj.push(drac.FieldEntry { key: "version", value: .Text(runtime.version.clone()) })
+        obj.push(drac.FieldEntry { key: "endpoint", value: .Text(runtime.endpoint.clone()) })
+        obj.sort_by { a, b => std.text.cmp(a.key, b.key) }
+        runtimes.push(drac.Field.Object(obj))
+    }
+    let fields = Vec.with_capacity(4)
+    fields.push(drac.FieldEntry { key: "active", value: .Bool(p.data.active) })
+    fields.push(drac.FieldEntry { key: "runtimes", value: .List(runtimes) })
+    fields.push(drac.FieldEntry { key: "total_containers", value: .UInt(p.data.total_containers) })
+    fields.push(drac.FieldEntry { key: "total_running", value: .UInt(p.data.total_running) })
+    fields
+}
+
+pub fn Plugin.display_value(p: Plugin) -> str fails { drac.Error } {
+    for runtime in p.data.runtimes {
+        if runtime.available {
+            return "${runtime.display_name} ${runtime.running}/${runtime.total}"
+        }
+    }
+    if p.last_error is .Some(err) {
+        fail drac.Error.new(.NotFound, err.clone())
+    }
+    fail drac.Error.new(.NotFound, "No running local containers found")
+}

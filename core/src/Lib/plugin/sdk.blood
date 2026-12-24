@@ -1,0 +1,468 @@
+/// JSON for the run-time plugin ABI: plugin metadata, readings and format requests.
+namespace drac.plugin.sdk
+
+/// A plugin's metadata as the ABI carries it: the manifest data plus what the provider
+/// or output format reports about itself.
+pub struct Metadata {
+    pub meta: drac.PluginMeta
+    pub provider_id: str
+    pub format_names: Vec<str>
+}
+
+/// One output format request: the format name, the core data and the collected readings.
+pub struct FormatRequest {
+    pub format: str
+    pub data: Vec<drac.Pair>
+    pub readings: Vec<drac.Reading>
+}
+
+@derive(Copy, std.Json)
+priv enum KindText { InfoProvider, OutputFormat }
+
+@derive(std.Json)
+priv struct MetaText {
+    id: str
+    name: str
+    version: str
+    author: str
+    description: str
+    kind: KindText
+    needs_network: bool = false
+    needs_filesystem: bool = false
+    needs_admin: bool = false
+    needs_caching: bool = false
+    fields: Vec<str> = []
+    provider_id: str = ""
+    format_names: Vec<str> = []
+}
+
+/// The metadata JSON: `drac.PluginMeta` plus `provider_id` and `format_names`.
+pub fn encode_metadata(meta: drac.PluginMeta, provider_id: str, format_names: Vec<str>) -> str {
+    let text = MetaText {
+        id: meta.id.clone(),
+        name: meta.name.clone(),
+        version: meta.version.clone(),
+        author: meta.author.clone(),
+        description: meta.description.clone(),
+        kind: match meta.kind { .InfoProvider => .InfoProvider, .OutputFormat => .OutputFormat },
+        needs_network: meta.needs_network,
+        needs_filesystem: meta.needs_filesystem,
+        needs_admin: meta.needs_admin,
+        needs_caching: meta.needs_caching,
+        fields: meta.fields.clone(),
+        provider_id: provider_id.clone(),
+        format_names: format_names.clone(),
+    }
+    std.json.encode(text)
+}
+
+/// Reads the metadata JSON; fails with ParseError when it isn't valid.
+pub fn decode_metadata(text: str) -> Metadata fails { drac.Error } {
+    let m = std.json.decode<MetaText>(text) catch {
+        std.json.Bad { .. } => fail drac.Error.new(.ParseError, "Invalid plugin metadata JSON"),
+    }
+    Metadata {
+        meta: drac.PluginMeta {
+            id: m.id,
+            name: m.name,
+            version: m.version,
+            author: m.author,
+            description: m.description,
+            kind: match m.kind { .InfoProvider => .InfoProvider, .OutputFormat => .OutputFormat },
+            needs_network: m.needs_network,
+            needs_filesystem: m.needs_filesystem,
+            needs_admin: m.needs_admin,
+            needs_caching: m.needs_caching,
+            fields: m.fields,
+        },
+        provider_id: m.provider_id,
+        format_names: m.format_names,
+    }
+}
+
+/// Writes `text` into the caller's buffer, at most its length, and returns the full length.
+pub fn copy_out(text: str, mut out: [u8]) -> i64 {
+    let n = text.len()
+    let take = if out.len() < n { out.len() } else { n }
+    let i: u64 = 0
+    while i < take {
+        out[i] = text.byte(i)
+        i += 1
+    }
+    n.to_i64()
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+priv fn push_json_string(mut out: str, text: str) {
+    out.push("\"")
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 34 || b == 92 || b < 32 {
+            if i > start { out.push(text[start..i]) }
+            if b == 34 {
+                out.push("\\\"")
+            } else if b == 92 {
+                out.push("\\\\")
+            } else if b == 8 {
+                out.push("\\b")
+            } else if b == 9 {
+                out.push("\\t")
+            } else if b == 10 {
+                out.push("\\n")
+            } else if b == 12 {
+                out.push("\\f")
+            } else if b == 13 {
+                out.push("\\r")
+            } else {
+                out.push("\\u00")
+                out.push_byte(HEX.byte((b >> 4).to_u64()) & 127)
+                out.push_byte(HEX.byte((b & 15).to_u64()) & 127)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if n > start { out.push(text[start..n]) }
+    out.push("\"")
+}
+
+priv fn push_field(mut out: str, value: drac.Field) {
+    match value {
+        .Bool(b) => {
+            out.push("{\"type\":\"bool\",\"value\":")
+            if b { out.push("true") } else { out.push("false") }
+            out.push("}")
+        },
+        .Int(n) => {
+            out.push("{\"type\":\"int\",\"value\":")
+            std.text.push_i64(mut out, n)
+            out.push("}")
+        },
+        .UInt(n) => {
+            out.push("{\"type\":\"uint\",\"value\":")
+            std.text.push_u64(mut out, n)
+            out.push("}")
+        },
+        .Float(x) => {
+            out.push("{\"type\":\"float\",\"value\":")
+            if std.f64.is_nan(x) {
+                out.push("\"nan\"")
+            } else if std.f64.is_infinite(x) {
+                if x < 0.0 { out.push("\"-inf\"") } else { out.push("\"inf\"") }
+            } else {
+                drac.plugin.formats.push_float(mut out, x, .Json)
+            }
+            out.push("}")
+        },
+        .Text(text) => {
+            out.push("{\"type\":\"text\",\"value\":")
+            push_json_string(mut out, text)
+            out.push("}")
+        },
+        .List(items) => {
+            out.push("{\"type\":\"list\",\"value\":[")
+            let first = true
+            for item in items {
+                if !first { out.push(",") }
+                first = false
+                push_field(mut out, item)
+            }
+            out.push("]}")
+        },
+        .Object(entries) => {
+            out.push("{\"type\":\"object\",\"value\":[")
+            let first = true
+            for entry in entries {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"key\":")
+                push_json_string(mut out, entry.key)
+                out.push(",\"value\":")
+                push_field(mut out, entry.value)
+                out.push("}")
+            }
+            out.push("]}")
+        },
+    }
+}
+
+priv fn push_entries(mut out: str, entries: [drac.FieldEntry]) {
+    out.push("[")
+    let first = true
+    for entry in entries {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"key\":")
+        push_json_string(mut out, entry.key)
+        out.push(",\"value\":")
+        push_field(mut out, entry.value)
+        out.push("}")
+    }
+    out.push("]")
+}
+
+priv fn push_reading(mut out: str, reading: drac.Reading) {
+    out.push("{\"id\":")
+    push_json_string(mut out, reading.id)
+    out.push(",\"icon\":")
+    push_json_string(mut out, reading.icon)
+    out.push(",\"label\":")
+    push_json_string(mut out, reading.label)
+    out.push(",\"fields\":")
+    if reading.fields is .Some(entries) {
+        push_entries(mut out, entries)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"value\":")
+    if reading.value is .Some(value) {
+        push_json_string(mut out, value)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"error\":")
+    if reading.error is .Some(message) {
+        push_json_string(mut out, message)
+    } else {
+        out.push("null")
+    }
+    out.push("}")
+}
+
+/// The reading JSON: its id, icon, label, fields, value and error.
+pub fn encode_reading(reading: drac.Reading) -> str {
+    let out = std.text.with_capacity(256)
+    push_reading(mut out, reading)
+    out
+}
+
+/// The JSON of one format request: `format`, `data` and `readings`.
+pub fn encode_format_request(format: str, data: [drac.Pair], readings: [drac.Reading]) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("{\"format\":")
+    push_json_string(mut out, format)
+    out.push(",\"data\":[")
+    let first = true
+    for pair in data {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"key\":")
+        push_json_string(mut out, pair.key)
+        out.push(",\"value\":")
+        push_json_string(mut out, pair.value)
+        out.push("}")
+    }
+    out.push("],\"readings\":[")
+    let first_reading = true
+    for reading in readings {
+        if !first_reading { out.push(",") }
+        first_reading = false
+        push_reading(mut out, reading)
+    }
+    out.push("]}")
+    out
+}
+
+priv fn bad(what: str, detail: str) -> drac.Error {
+    drac.Error.new(.ParseError, "Invalid plugin $what JSON: $detail")
+}
+
+priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let got: Result<std.json.Value, std.NotFound> = try v.get(key)
+    match got {
+        .Ok(found) => .Some(found),
+        .Err(_) => .None,
+    }
+}
+
+priv fn at_or_fail(v: std.json.Value, i: u64, what: str) -> std.json.Value fails { drac.Error } {
+    let got: Result<std.json.Value, std.NotFound> = try v.at(i)
+    match got {
+        .Ok(found) => found,
+        .Err(_) => fail bad(what, "missing array element"),
+    }
+}
+
+priv fn text_field(v: std.json.Value, key: str, what: str) -> str fails { drac.Error } {
+    let found = match opt_field(v, key) {
+        .Some(value) => value,
+        .None => fail bad(what, "missing '$key'"),
+    }
+    match found.as_str() {
+        .Some(text) => text,
+        .None => fail bad(what, "'$key' must be a string"),
+    }
+}
+
+priv fn decode_entry(v: std.json.Value, what: str) -> drac.FieldEntry fails { drac.Error } {
+    if !v.is_object() { fail bad(what, "field entry must be an object") }
+    let key = text_field(v, "key", what)?
+    let raw = match opt_field(v, "value") {
+        .Some(value) => value,
+        .None => fail bad(what, "field entry has no value"),
+    }
+    drac.FieldEntry { key: key, value: decode_field(raw, what)? }
+}
+
+priv fn decode_field(v: std.json.Value, what: str) -> drac.Field fails { drac.Error } {
+    if !v.is_object() { fail bad(what, "field value must be an object") }
+    let ty = text_field(v, "type", what)?
+    let raw = match opt_field(v, "value") {
+        .Some(value) => value,
+        .None => fail bad(what, "field value has no value"),
+    }
+    if ty == "bool" {
+        match raw.as_bool() {
+            .Some(b) => return .Bool(b),
+            .None => fail bad(what, "bool value expected"),
+        }
+    }
+    if ty == "int" {
+        match raw.as_i64() {
+            .Some(n) => return .Int(n),
+            .None => fail bad(what, "int value expected"),
+        }
+    }
+    if ty == "uint" {
+        match raw.as_u64() {
+            .Some(n) => return .UInt(n),
+            .None => fail bad(what, "uint value expected"),
+        }
+    }
+    if ty == "float" {
+        if raw.is_null() { return .Float(std.f64.NAN) }
+        if raw.as_str() is .Some(text) {
+            if text == "nan" { return .Float(std.f64.NAN) }
+            if text == "inf" { return .Float(std.f64.INFINITY) }
+            if text == "-inf" { return .Float(std.f64.NEG_INFINITY) }
+            fail bad(what, "float value expected")
+        }
+        match raw.as_f64() {
+            .Some(x) => return .Float(x),
+            .None => fail bad(what, "float value expected"),
+        }
+    }
+    if ty == "text" {
+        match raw.as_str() {
+            .Some(text) => return .Text(text),
+            .None => fail bad(what, "text value expected"),
+        }
+    }
+    if ty == "list" {
+        if !raw.is_array() { fail bad(what, "list value expected") }
+        let items = Vec.with_capacity(raw.len())
+        let i: u64 = 0
+        while i < raw.len() {
+            items.push(decode_field(at_or_fail(raw, i, what)?, what)?)
+            i += 1
+        }
+        return .List(items)
+    }
+    if ty == "object" {
+        if !raw.is_array() { fail bad(what, "object value expected") }
+        let entries = Vec.with_capacity(raw.len())
+        let i: u64 = 0
+        while i < raw.len() {
+            entries.push(decode_entry(at_or_fail(raw, i, what)?, what)?)
+            i += 1
+        }
+        return .Object(entries)
+    }
+    fail bad(what, "unknown field type '$ty'")
+}
+
+priv fn decode_reading_value(v: std.json.Value, what: str) -> drac.Reading fails { drac.Error } {
+    if !v.is_object() { fail bad(what, "reading must be an object") }
+    let fields: Option<Vec<drac.FieldEntry>> = .None
+    if opt_field(v, "fields") is .Some(raw) {
+        if raw.is_array() {
+            let entries = Vec.with_capacity(raw.len())
+            let i: u64 = 0
+            while i < raw.len() {
+                entries.push(decode_entry(at_or_fail(raw, i, what)?, what)?)
+                i += 1
+            }
+            fields = .Some(entries)
+        } else if !raw.is_null() {
+            fail bad(what, "'fields' must be an array or null")
+        }
+    }
+    let value: Option<str> = .None
+    if opt_field(v, "value") is .Some(raw) {
+        if !raw.is_null() {
+            match raw.as_str() {
+                .Some(text) => value = .Some(text),
+                .None => fail bad(what, "'value' must be a string or null"),
+            }
+        }
+    }
+    let error: Option<str> = .None
+    if opt_field(v, "error") is .Some(raw) {
+        if !raw.is_null() {
+            match raw.as_str() {
+                .Some(text) => error = .Some(text),
+                .None => fail bad(what, "'error' must be a string or null"),
+            }
+        }
+    }
+    drac.Reading {
+        id: text_field(v, "id", what)?,
+        icon: text_field(v, "icon", what)?,
+        label: text_field(v, "label", what)?,
+        fields: fields,
+        value: value,
+        error: error,
+    }
+}
+
+/// Reads a reading JSON; fails with ParseError when it isn't valid.
+pub fn decode_reading(text: str) -> drac.Reading fails { drac.Error } {
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail bad("reading", "not valid JSON"),
+    }
+    decode_reading_value(value, "reading")?
+}
+
+/// Reads a format request JSON; fails with ParseError when it isn't valid.
+pub fn decode_format_request(text: str) -> FormatRequest fails { drac.Error } {
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail bad("format request", "not valid JSON"),
+    }
+    let what = "format request"
+    if !value.is_object() { fail bad(what, "not an object") }
+    let format = text_field(value, "format", what)?
+    let data = Vec.new<drac.Pair>()
+    if opt_field(value, "data") is .Some(raw) {
+        if raw.is_array() {
+            let i: u64 = 0
+            while i < raw.len() {
+                let item = at_or_fail(raw, i, what)?
+                if !item.is_object() { fail bad(what, "data entry must be an object") }
+                data.push(drac.Pair {
+                    key: text_field(item, "key", what)?,
+                    value: text_field(item, "value", what)?,
+                })
+                i += 1
+            }
+        } else if !raw.is_null() {
+            fail bad(what, "'data' must be an array or null")
+        }
+    }
+    let readings = Vec.new<drac.Reading>()
+    if opt_field(value, "readings") is .Some(raw) {
+        if raw.is_array() {
+            let i: u64 = 0
+            while i < raw.len() {
+                readings.push(decode_reading_value(at_or_fail(raw, i, what)?, what)?)
+                i += 1
+            }
+        } else if !raw.is_null() {
+            fail bad(what, "'readings' must be an array or null")
+        }
+    }
+    FormatRequest { format: format, data: data, readings: readings }
+}

@@ -1,0 +1,198 @@
+namespace draconis.ui.layout_tests
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let len = text.len()
+    while pos < len {
+        if text.byte(pos) == 10 {
+            lines.push(text[start..pos].clone())
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if start < len {
+        lines.push(text[start..len].clone())
+    }
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() {
+        let _ = lines.pop() ?? ""
+    }
+    lines
+}
+
+priv fn widest_line(text: str) -> u64 {
+    let widest: u64 = 0
+    for line in split_lines(text) {
+        let w = draconis.ui.text.width(line)
+        if w > widest {
+            widest = w
+        }
+    }
+    widest
+}
+
+/// Width of the bordered box alone, ignoring any logo to its left.
+priv fn box_width(text: str) -> u64 {
+    for line in split_lines(text) {
+        match std.text.find_sub_in(line, 0, line.len(), "╭") {
+            .Some(corner) => return draconis.ui.text.width(line[corner..line.len()]),
+            .None => {},
+        }
+    }
+    0
+}
+
+priv fn row(key: str, label: Option<str>) -> draconis.config.LayoutRow {
+    draconis.config.LayoutRow {
+        key: key.clone(),
+        label: label.clone(),
+        icon: .None,
+        color: .White,
+        auto_wrap: false,
+    }
+}
+
+priv fn test_config() -> draconis.config.Config {
+    let config = draconis.config.Config.default_for("Test")
+    let system_rows: Vec<draconis.config.LayoutRow> = []
+    system_rows.push(row("date", .Some("A Deliberately Long Row Label For Layout")))
+    system_rows.push(row("kernel", .None))
+    system_rows.push(row("shell", .None))
+    let misc_rows: Vec<draconis.config.LayoutRow> = []
+    misc_rows.push(row("uptime", .None))
+    let groups: Vec<draconis.config.LayoutGroup> = []
+    groups.push(draconis.config.LayoutGroup { name: "system", rows: system_rows })
+    groups.push(draconis.config.LayoutGroup { name: "misc", rows: misc_rows })
+    config.layout = groups
+    config
+}
+
+priv fn test_info() -> draconis.info.SystemInfo {
+    draconis.info.SystemInfo {
+        date: .Value("December 23rd"),
+        host: .Skipped,
+        kernel: .Value("7.3.7"),
+        os: .Value(drac.OsInfo { name: "NixOS", version: "27.05", id: "nixos" }),
+        memory: .Skipped,
+        desktop: .Skipped,
+        window_manager: .Skipped,
+        disk: .Skipped,
+        shell: .Value("bash"),
+        cpu: .Skipped,
+        cores: .Skipped,
+        gpu: .Skipped,
+        uptime: .Value(12345),
+        packages: .Skipped,
+        readings: [],
+    }
+}
+
+priv fn size_for(width: u64) -> draconis.ui.logo.TermSize {
+    draconis.ui.logo.TermSize { cols: .Some(width), rows: .None }
+}
+
+priv fn unlimited() -> draconis.ui.logo.TermSize {
+    draconis.ui.logo.TermSize { cols: .None, rows: .None }
+}
+
+test "Layout fits inside the requested terminal width" {
+    let config = test_config()
+    let info = test_info()
+    let loc = drac.locale.Locale { code: "en" }
+    let widths: Vec<u64> = [16, 24, 30, 45, 60, 78, 100, 160]
+    for width in widths {
+        let rendered = draconis.ui.layout.render(config, info, loc, false, .None, size_for(width))
+        assert widest_line(rendered) <= width
+    }
+}
+
+test "Long values wrap at max_width" {
+    let config = test_config()
+    let info = test_info()
+    info.gpu = .Value("Example GPU 9000 (Metal over Example GPU 9000 (Vulkan, with a long driver name))")
+    config.layout.push(draconis.config.LayoutGroup { name: "hardware", rows: [row("gpu", .None)] })
+    let loc = drac.locale.Locale { code: "en" }
+    assert box_width(draconis.ui.layout.render(config, info, loc, true, .None, unlimited())) == 60
+    assert box_width(draconis.ui.layout.render(config, info, loc, true, .None, size_for(58))) == 58
+    config.max_width = 0
+    assert box_width(draconis.ui.layout.render(config, info, loc, true, .None, unlimited())) > 80
+    config.max_width = 1
+    assert box_width(draconis.ui.layout.render(config, info, loc, true, .None, unlimited())) < 60
+}
+
+test "A width of zero opts out of adapting the layout" {
+    let config = test_config()
+    let info = test_info()
+    let loc = drac.locale.Locale { code: "en" }
+    let unconstrained = draconis.ui.layout.render(config, info, loc, false, .None, unlimited())
+    let narrow = draconis.ui.layout.render(config, info, loc, false, .None, size_for(40))
+    assert widest_line(unconstrained) > 40
+    assert widest_line(narrow) <= 40
+}
+
+test "Disabling responsive layout ignores the terminal size" {
+    let config = test_config()
+    let info = test_info()
+    let loc = drac.locale.Locale { code: "en" }
+    let fixed = config.clone()
+    fixed.responsive = false
+
+    assert widest_line(draconis.ui.layout.render(fixed, info, loc, true, .None, unlimited())) == widest_line(draconis.ui.layout.render(fixed, info, loc, true, .None, size_for(0)))
+    assert widest_line(draconis.ui.layout.render(fixed, info, loc, true, .None, size_for(40))) <= 40
+}
+
+test "The logo is dropped rather than crushing the box" {
+    let config = test_config()
+    let info = test_info()
+    let loc = drac.locale.Locale { code: "en" }
+    let natural = box_width(draconis.ui.layout.render(config, info, loc, true, .None, unlimited()))
+
+    let roomy = draconis.ui.layout.render(config, info, loc, false, .None, size_for(400))
+    assert widest_line(roomy) > natural
+    assert box_width(roomy) == natural
+
+    let snug = draconis.ui.layout.render(config, info, loc, false, .None, size_for(natural))
+    assert widest_line(snug) == natural
+    assert split_lines(snug)[0].starts_with("╭")
+}
+
+test "Neither the output nor the box ever shrinks as the terminal grows" {
+    let config = test_config()
+    let info = test_info()
+    let loc = drac.locale.Locale { code: "en" }
+    let previous_line: u64 = 0
+    let previous_box: u64 = 0
+    for width in 16..=200 {
+        let rendered = draconis.ui.layout.render(config, info, loc, false, .None, size_for(width))
+        let line = widest_line(rendered)
+        let box = box_width(rendered)
+        assert line >= previous_line
+        assert box >= previous_box
+        previous_line = line
+        previous_box = box
+    }
+}
+
+test "The box holds its natural width until the terminal forces it narrower" {
+    let config = test_config()
+    let info = test_info()
+    let loc = drac.locale.Locale { code: "en" }
+    let natural = box_width(draconis.ui.layout.render(config, info, loc, true, .None, unlimited()))
+
+    for width in natural..=natural + 60 {
+        let rendered = draconis.ui.layout.render(config, info, loc, false, .None, size_for(width))
+        assert box_width(rendered) == natural
+    }
+}
+
+test "Very narrow terminals fall back to a borderless list" {
+    let config = test_config()
+    let info = test_info()
+    let loc = drac.locale.Locale { code: "en" }
+    let rendered = draconis.ui.layout.render(config, info, loc, false, .None, size_for(16))
+
+    assert widest_line(rendered) <= 16
+    assert !std.text.contains(rendered, "╭")
+    assert !std.text.contains(rendered, "│")
+}

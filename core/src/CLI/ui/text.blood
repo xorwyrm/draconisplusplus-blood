@@ -1,0 +1,573 @@
+/// Measuring and fitting terminal text: escapes are free, wide characters cost two columns.
+namespace draconis.ui.text
+
+@derive(Copy)
+priv struct Range {
+    lo: u32
+    hi: u32
+}
+
+priv const WIDTH_ZERO_RANGES: [Range; 198] = [
+    Range { lo: 0x600, hi: 0x605 },    Range { lo: 0x6DD, hi: 0x6DD },    Range { lo: 0x70F, hi: 0x70F },    Range { lo: 0x890, hi: 0x891 },
+    Range { lo: 0x8E2, hi: 0x8E2 },    Range { lo: 0x903, hi: 0x903 },    Range { lo: 0x93B, hi: 0x93B },    Range { lo: 0x93E, hi: 0x940 },
+    Range { lo: 0x949, hi: 0x94C },    Range { lo: 0x94E, hi: 0x94F },    Range { lo: 0x982, hi: 0x983 },    Range { lo: 0x9BE, hi: 0x9C0 },
+    Range { lo: 0x9C7, hi: 0x9C8 },    Range { lo: 0x9CB, hi: 0x9CC },    Range { lo: 0x9D7, hi: 0x9D7 },    Range { lo: 0xA03, hi: 0xA03 },
+    Range { lo: 0xA3E, hi: 0xA40 },    Range { lo: 0xA83, hi: 0xA83 },    Range { lo: 0xABE, hi: 0xAC0 },    Range { lo: 0xAC9, hi: 0xAC9 },
+    Range { lo: 0xACB, hi: 0xACC },    Range { lo: 0xB02, hi: 0xB03 },    Range { lo: 0xB3E, hi: 0xB3E },    Range { lo: 0xB40, hi: 0xB40 },
+    Range { lo: 0xB47, hi: 0xB48 },    Range { lo: 0xB4B, hi: 0xB4C },    Range { lo: 0xB57, hi: 0xB57 },    Range { lo: 0xBBE, hi: 0xBBF },
+    Range { lo: 0xBC1, hi: 0xBC2 },    Range { lo: 0xBC6, hi: 0xBC8 },    Range { lo: 0xBCA, hi: 0xBCC },    Range { lo: 0xBD7, hi: 0xBD7 },
+    Range { lo: 0xC01, hi: 0xC03 },    Range { lo: 0xC41, hi: 0xC44 },    Range { lo: 0xC82, hi: 0xC83 },    Range { lo: 0xCBE, hi: 0xCBE },
+    Range { lo: 0xCC0, hi: 0xCC4 },    Range { lo: 0xCC7, hi: 0xCC8 },    Range { lo: 0xCCA, hi: 0xCCB },    Range { lo: 0xCD5, hi: 0xCD6 },
+    Range { lo: 0xCF3, hi: 0xCF3 },    Range { lo: 0xD02, hi: 0xD03 },    Range { lo: 0xD3E, hi: 0xD40 },    Range { lo: 0xD46, hi: 0xD48 },
+    Range { lo: 0xD4A, hi: 0xD4C },    Range { lo: 0xD57, hi: 0xD57 },    Range { lo: 0xD82, hi: 0xD83 },    Range { lo: 0xDCF, hi: 0xDD1 },
+    Range { lo: 0xDD8, hi: 0xDDF },    Range { lo: 0xDF2, hi: 0xDF3 },    Range { lo: 0xF3E, hi: 0xF3F },    Range { lo: 0xF7F, hi: 0xF7F },
+    Range { lo: 0x102B, hi: 0x102C },    Range { lo: 0x1031, hi: 0x1031 },    Range { lo: 0x1038, hi: 0x1038 },    Range { lo: 0x103B, hi: 0x103C },
+    Range { lo: 0x1056, hi: 0x1057 },    Range { lo: 0x1062, hi: 0x1064 },    Range { lo: 0x1067, hi: 0x106D },    Range { lo: 0x1083, hi: 0x1084 },
+    Range { lo: 0x1087, hi: 0x108C },    Range { lo: 0x108F, hi: 0x108F },    Range { lo: 0x109A, hi: 0x109C },    Range { lo: 0x1715, hi: 0x1715 },
+    Range { lo: 0x1734, hi: 0x1734 },    Range { lo: 0x17B6, hi: 0x17B6 },    Range { lo: 0x17BE, hi: 0x17C5 },    Range { lo: 0x17C7, hi: 0x17C8 },
+    Range { lo: 0x1923, hi: 0x1926 },    Range { lo: 0x1929, hi: 0x192B },    Range { lo: 0x1930, hi: 0x1931 },    Range { lo: 0x1933, hi: 0x1938 },
+    Range { lo: 0x1A19, hi: 0x1A1A },    Range { lo: 0x1A55, hi: 0x1A55 },    Range { lo: 0x1A57, hi: 0x1A57 },    Range { lo: 0x1A61, hi: 0x1A61 },
+    Range { lo: 0x1A63, hi: 0x1A64 },    Range { lo: 0x1A6D, hi: 0x1A72 },    Range { lo: 0x1B04, hi: 0x1B04 },    Range { lo: 0x1B35, hi: 0x1B35 },
+    Range { lo: 0x1B3B, hi: 0x1B3B },    Range { lo: 0x1B3D, hi: 0x1B41 },    Range { lo: 0x1B43, hi: 0x1B44 },    Range { lo: 0x1B82, hi: 0x1B82 },
+    Range { lo: 0x1BA1, hi: 0x1BA1 },    Range { lo: 0x1BA6, hi: 0x1BA7 },    Range { lo: 0x1BAA, hi: 0x1BAA },    Range { lo: 0x1BE7, hi: 0x1BE7 },
+    Range { lo: 0x1BEA, hi: 0x1BEC },    Range { lo: 0x1BEE, hi: 0x1BEE },    Range { lo: 0x1BF2, hi: 0x1BF3 },    Range { lo: 0x1C24, hi: 0x1C2B },
+    Range { lo: 0x1C34, hi: 0x1C35 },    Range { lo: 0x1CE1, hi: 0x1CE1 },    Range { lo: 0x1CF7, hi: 0x1CF7 },    Range { lo: 0xA823, hi: 0xA824 },
+    Range { lo: 0xA827, hi: 0xA827 },    Range { lo: 0xA880, hi: 0xA881 },    Range { lo: 0xA8B4, hi: 0xA8C3 },    Range { lo: 0xA952, hi: 0xA953 },
+    Range { lo: 0xA983, hi: 0xA983 },    Range { lo: 0xA9B4, hi: 0xA9B5 },    Range { lo: 0xA9BA, hi: 0xA9BB },    Range { lo: 0xA9BE, hi: 0xA9C0 },
+    Range { lo: 0xAA2F, hi: 0xAA30 },    Range { lo: 0xAA33, hi: 0xAA34 },    Range { lo: 0xAA4D, hi: 0xAA4D },    Range { lo: 0xAA7B, hi: 0xAA7B },
+    Range { lo: 0xAA7D, hi: 0xAA7D },    Range { lo: 0xAAEB, hi: 0xAAEB },    Range { lo: 0xAAEE, hi: 0xAAEF },    Range { lo: 0xAAF5, hi: 0xAAF5 },
+    Range { lo: 0xABE3, hi: 0xABE4 },    Range { lo: 0xABE6, hi: 0xABE7 },    Range { lo: 0xABE9, hi: 0xABEA },    Range { lo: 0xABEC, hi: 0xABEC },
+    Range { lo: 0x11000, hi: 0x11000 },    Range { lo: 0x11002, hi: 0x11002 },    Range { lo: 0x11082, hi: 0x11082 },    Range { lo: 0x110B0, hi: 0x110B2 },
+    Range { lo: 0x110B7, hi: 0x110B8 },    Range { lo: 0x110BD, hi: 0x110BD },    Range { lo: 0x110CD, hi: 0x110CD },    Range { lo: 0x1112C, hi: 0x1112C },
+    Range { lo: 0x11145, hi: 0x11146 },    Range { lo: 0x11182, hi: 0x11182 },    Range { lo: 0x111B3, hi: 0x111B5 },    Range { lo: 0x111BF, hi: 0x111C0 },
+    Range { lo: 0x111CE, hi: 0x111CE },    Range { lo: 0x1122C, hi: 0x1122E },    Range { lo: 0x11232, hi: 0x11233 },    Range { lo: 0x11235, hi: 0x11235 },
+    Range { lo: 0x112E0, hi: 0x112E2 },    Range { lo: 0x11302, hi: 0x11303 },    Range { lo: 0x1133E, hi: 0x1133F },    Range { lo: 0x11341, hi: 0x11344 },
+    Range { lo: 0x11347, hi: 0x11348 },    Range { lo: 0x1134B, hi: 0x1134D },    Range { lo: 0x11357, hi: 0x11357 },    Range { lo: 0x11362, hi: 0x11363 },
+    Range { lo: 0x113B8, hi: 0x113BA },    Range { lo: 0x113C2, hi: 0x113C2 },    Range { lo: 0x113C5, hi: 0x113C5 },    Range { lo: 0x113C7, hi: 0x113CA },
+    Range { lo: 0x113CC, hi: 0x113CD },    Range { lo: 0x113CF, hi: 0x113CF },    Range { lo: 0x11435, hi: 0x11437 },    Range { lo: 0x11440, hi: 0x11441 },
+    Range { lo: 0x11445, hi: 0x11445 },    Range { lo: 0x114B0, hi: 0x114B2 },    Range { lo: 0x114B9, hi: 0x114B9 },    Range { lo: 0x114BB, hi: 0x114BE },
+    Range { lo: 0x114C1, hi: 0x114C1 },    Range { lo: 0x115AF, hi: 0x115B1 },    Range { lo: 0x115B8, hi: 0x115BB },    Range { lo: 0x115BE, hi: 0x115BE },
+    Range { lo: 0x11630, hi: 0x11632 },    Range { lo: 0x1163B, hi: 0x1163C },    Range { lo: 0x1163E, hi: 0x1163E },    Range { lo: 0x116AC, hi: 0x116AC },
+    Range { lo: 0x116AE, hi: 0x116AF },    Range { lo: 0x116B6, hi: 0x116B6 },    Range { lo: 0x1171E, hi: 0x1171E },    Range { lo: 0x11720, hi: 0x11721 },
+    Range { lo: 0x11726, hi: 0x11726 },    Range { lo: 0x1182C, hi: 0x1182E },    Range { lo: 0x11838, hi: 0x11838 },    Range { lo: 0x11930, hi: 0x11935 },
+    Range { lo: 0x11937, hi: 0x11938 },    Range { lo: 0x1193D, hi: 0x1193D },    Range { lo: 0x11940, hi: 0x11940 },    Range { lo: 0x11942, hi: 0x11942 },
+    Range { lo: 0x119D1, hi: 0x119D3 },    Range { lo: 0x119DC, hi: 0x119DF },    Range { lo: 0x119E4, hi: 0x119E4 },    Range { lo: 0x11A39, hi: 0x11A39 },
+    Range { lo: 0x11A57, hi: 0x11A58 },    Range { lo: 0x11A97, hi: 0x11A97 },    Range { lo: 0x11B61, hi: 0x11B61 },    Range { lo: 0x11B65, hi: 0x11B65 },
+    Range { lo: 0x11B67, hi: 0x11B67 },    Range { lo: 0x11C2F, hi: 0x11C2F },    Range { lo: 0x11C3E, hi: 0x11C3E },    Range { lo: 0x11CA9, hi: 0x11CA9 },
+    Range { lo: 0x11CB1, hi: 0x11CB1 },    Range { lo: 0x11CB4, hi: 0x11CB4 },    Range { lo: 0x11D8A, hi: 0x11D8E },    Range { lo: 0x11D93, hi: 0x11D94 },
+    Range { lo: 0x11D96, hi: 0x11D96 },    Range { lo: 0x11EF5, hi: 0x11EF6 },    Range { lo: 0x11F03, hi: 0x11F03 },    Range { lo: 0x11F34, hi: 0x11F35 },
+    Range { lo: 0x11F3E, hi: 0x11F3F },    Range { lo: 0x11F41, hi: 0x11F41 },    Range { lo: 0x1612A, hi: 0x1612C },    Range { lo: 0x16F51, hi: 0x16F87 },
+    Range { lo: 0x1D165, hi: 0x1D166 },    Range { lo: 0x1D16D, hi: 0x1D172 },
+]
+
+priv const WIDTH_ONE_FROM_ZERO: [Range; 20] = [
+    Range { lo: 0x5C8, hi: 0x5C9 },    Range { lo: 0xB53, hi: 0xB54 },    Range { lo: 0x1160, hi: 0x11FF },    Range { lo: 0x1ADE, hi: 0x1ADF },
+    Range { lo: 0x1AEC, hi: 0x1AF0 },    Range { lo: 0x2065, hi: 0x2065 },    Range { lo: 0xD7B0, hi: 0xD7C6 },    Range { lo: 0xD7CB, hi: 0xD7FB },
+    Range { lo: 0xFFF0, hi: 0xFFF8 },    Range { lo: 0x10ECB, hi: 0x10ECF },    Range { lo: 0x10EF0, hi: 0x10EF9 },    Range { lo: 0x11DF0, hi: 0x11DF0 },
+    Range { lo: 0x16D63, hi: 0x16D63 },    Range { lo: 0x16D67, hi: 0x16D6A },    Range { lo: 0x1D127, hi: 0x1D128 },    Range { lo: 0x1D25B, hi: 0x1D25C },
+    Range { lo: 0xE0000, hi: 0xE0000 },    Range { lo: 0xE0002, hi: 0xE001F },    Range { lo: 0xE0080, hi: 0xE00FF },    Range { lo: 0xE01F0, hi: 0xE0FFF },
+]
+
+priv const WIDTH_ONE_FROM_TWO: [Range; 26] = [
+    Range { lo: 0xFA6E, hi: 0xFA6F },    Range { lo: 0xFADA, hi: 0xFAFF },    Range { lo: 0x18CD6, hi: 0x18CDA },    Range { lo: 0x18D1F, hi: 0x18D20 },
+    Range { lo: 0x18E00, hi: 0x19191 },    Range { lo: 0x191A0, hi: 0x191D2 },    Range { lo: 0x1B123, hi: 0x1B128 },    Range { lo: 0x1B168, hi: 0x1B168 },
+    Range { lo: 0x1F1AE, hi: 0x1F1AE },    Range { lo: 0x1F1E6, hi: 0x1F1FF },    Range { lo: 0x1F6D9, hi: 0x1F6D9 },    Range { lo: 0x1F7DA, hi: 0x1F7DA },
+    Range { lo: 0x1FA8B, hi: 0x1FA8D },    Range { lo: 0x1FACC, hi: 0x1FACC },    Range { lo: 0x1FADD, hi: 0x1FADD },    Range { lo: 0x1FAEB, hi: 0x1FAEB },
+    Range { lo: 0x1FAF9, hi: 0x1FAFA },    Range { lo: 0x2A6E0, hi: 0x2A6FF },    Range { lo: 0x2B81E, hi: 0x2B81F },    Range { lo: 0x2CEAE, hi: 0x2CEAF },
+    Range { lo: 0x2EBE1, hi: 0x2EBEF },    Range { lo: 0x2EE5E, hi: 0x2F7FF },    Range { lo: 0x2FA1E, hi: 0x2FFFD },    Range { lo: 0x3134B, hi: 0x3134F },
+    Range { lo: 0x3347A, hi: 0x3FC3F },    Range { lo: 0x3FC40, hi: 0x3FFFD },
+]
+
+priv const EP_RANGES: [Range; 148] = [
+    Range { lo: 0xA9, hi: 0xA9 },    Range { lo: 0xAE, hi: 0xAE },    Range { lo: 0x203C, hi: 0x203C },    Range { lo: 0x2049, hi: 0x2049 },
+    Range { lo: 0x2122, hi: 0x2122 },    Range { lo: 0x2139, hi: 0x2139 },    Range { lo: 0x2194, hi: 0x2199 },    Range { lo: 0x21A9, hi: 0x21AA },
+    Range { lo: 0x231A, hi: 0x231B },    Range { lo: 0x2328, hi: 0x2328 },    Range { lo: 0x23CF, hi: 0x23CF },    Range { lo: 0x23E9, hi: 0x23F3 },
+    Range { lo: 0x23F8, hi: 0x23FA },    Range { lo: 0x24C2, hi: 0x24C2 },    Range { lo: 0x25AA, hi: 0x25AB },    Range { lo: 0x25B6, hi: 0x25B6 },
+    Range { lo: 0x25C0, hi: 0x25C0 },    Range { lo: 0x25FB, hi: 0x25FE },    Range { lo: 0x2600, hi: 0x2604 },    Range { lo: 0x260E, hi: 0x260E },
+    Range { lo: 0x2611, hi: 0x2611 },    Range { lo: 0x2614, hi: 0x2615 },    Range { lo: 0x2618, hi: 0x2618 },    Range { lo: 0x261D, hi: 0x261D },
+    Range { lo: 0x2620, hi: 0x2620 },    Range { lo: 0x2622, hi: 0x2623 },    Range { lo: 0x2626, hi: 0x2626 },    Range { lo: 0x262A, hi: 0x262A },
+    Range { lo: 0x262E, hi: 0x262F },    Range { lo: 0x2638, hi: 0x263A },    Range { lo: 0x2640, hi: 0x2640 },    Range { lo: 0x2642, hi: 0x2642 },
+    Range { lo: 0x2648, hi: 0x2653 },    Range { lo: 0x265F, hi: 0x2660 },    Range { lo: 0x2663, hi: 0x2663 },    Range { lo: 0x2665, hi: 0x2666 },
+    Range { lo: 0x2668, hi: 0x2668 },    Range { lo: 0x267B, hi: 0x267B },    Range { lo: 0x267E, hi: 0x267F },    Range { lo: 0x2692, hi: 0x2697 },
+    Range { lo: 0x2699, hi: 0x2699 },    Range { lo: 0x269B, hi: 0x269C },    Range { lo: 0x26A0, hi: 0x26A1 },    Range { lo: 0x26A7, hi: 0x26A7 },
+    Range { lo: 0x26AA, hi: 0x26AB },    Range { lo: 0x26B0, hi: 0x26B1 },    Range { lo: 0x26BD, hi: 0x26BE },    Range { lo: 0x26C4, hi: 0x26C5 },
+    Range { lo: 0x26C8, hi: 0x26C8 },    Range { lo: 0x26CE, hi: 0x26CF },    Range { lo: 0x26D1, hi: 0x26D1 },    Range { lo: 0x26D3, hi: 0x26D4 },
+    Range { lo: 0x26E9, hi: 0x26EA },    Range { lo: 0x26F0, hi: 0x26F5 },    Range { lo: 0x26F7, hi: 0x26FA },    Range { lo: 0x26FD, hi: 0x26FD },
+    Range { lo: 0x2702, hi: 0x2702 },    Range { lo: 0x2705, hi: 0x2705 },    Range { lo: 0x2708, hi: 0x270D },    Range { lo: 0x270F, hi: 0x270F },
+    Range { lo: 0x2712, hi: 0x2712 },    Range { lo: 0x2714, hi: 0x2714 },    Range { lo: 0x2716, hi: 0x2716 },    Range { lo: 0x271D, hi: 0x271D },
+    Range { lo: 0x2721, hi: 0x2721 },    Range { lo: 0x2728, hi: 0x2728 },    Range { lo: 0x2733, hi: 0x2734 },    Range { lo: 0x2744, hi: 0x2744 },
+    Range { lo: 0x2747, hi: 0x2747 },    Range { lo: 0x274C, hi: 0x274C },    Range { lo: 0x274E, hi: 0x274E },    Range { lo: 0x2753, hi: 0x2755 },
+    Range { lo: 0x2757, hi: 0x2757 },    Range { lo: 0x2763, hi: 0x2764 },    Range { lo: 0x2795, hi: 0x2797 },    Range { lo: 0x27A1, hi: 0x27A1 },
+    Range { lo: 0x27B0, hi: 0x27B0 },    Range { lo: 0x27BF, hi: 0x27BF },    Range { lo: 0x2934, hi: 0x2935 },    Range { lo: 0x2B05, hi: 0x2B07 },
+    Range { lo: 0x2B1B, hi: 0x2B1C },    Range { lo: 0x2B50, hi: 0x2B50 },    Range { lo: 0x2B55, hi: 0x2B55 },    Range { lo: 0x3030, hi: 0x3030 },
+    Range { lo: 0x303D, hi: 0x303D },    Range { lo: 0x3297, hi: 0x3297 },    Range { lo: 0x3299, hi: 0x3299 },    Range { lo: 0x1F004, hi: 0x1F004 },
+    Range { lo: 0x1F0CF, hi: 0x1F0CF },    Range { lo: 0x1F170, hi: 0x1F171 },    Range { lo: 0x1F17E, hi: 0x1F17F },    Range { lo: 0x1F18E, hi: 0x1F18E },
+    Range { lo: 0x1F191, hi: 0x1F19A },    Range { lo: 0x1F201, hi: 0x1F202 },    Range { lo: 0x1F21A, hi: 0x1F21A },    Range { lo: 0x1F22F, hi: 0x1F22F },
+    Range { lo: 0x1F232, hi: 0x1F23A },    Range { lo: 0x1F250, hi: 0x1F251 },    Range { lo: 0x1F300, hi: 0x1F321 },    Range { lo: 0x1F324, hi: 0x1F393 },
+    Range { lo: 0x1F396, hi: 0x1F397 },    Range { lo: 0x1F399, hi: 0x1F39B },    Range { lo: 0x1F39E, hi: 0x1F3F0 },    Range { lo: 0x1F3F3, hi: 0x1F3F5 },
+    Range { lo: 0x1F3F7, hi: 0x1F3FA },    Range { lo: 0x1F400, hi: 0x1F4FD },    Range { lo: 0x1F4FF, hi: 0x1F53D },    Range { lo: 0x1F549, hi: 0x1F54E },
+    Range { lo: 0x1F550, hi: 0x1F567 },    Range { lo: 0x1F56F, hi: 0x1F570 },    Range { lo: 0x1F573, hi: 0x1F57A },    Range { lo: 0x1F587, hi: 0x1F587 },
+    Range { lo: 0x1F58A, hi: 0x1F58D },    Range { lo: 0x1F590, hi: 0x1F590 },    Range { lo: 0x1F595, hi: 0x1F596 },    Range { lo: 0x1F5A4, hi: 0x1F5A5 },
+    Range { lo: 0x1F5A8, hi: 0x1F5A8 },    Range { lo: 0x1F5B1, hi: 0x1F5B2 },    Range { lo: 0x1F5BC, hi: 0x1F5BC },    Range { lo: 0x1F5C2, hi: 0x1F5C4 },
+    Range { lo: 0x1F5D1, hi: 0x1F5D3 },    Range { lo: 0x1F5DC, hi: 0x1F5DE },    Range { lo: 0x1F5E1, hi: 0x1F5E1 },    Range { lo: 0x1F5E3, hi: 0x1F5E3 },
+    Range { lo: 0x1F5E8, hi: 0x1F5E8 },    Range { lo: 0x1F5EF, hi: 0x1F5EF },    Range { lo: 0x1F5F3, hi: 0x1F5F3 },    Range { lo: 0x1F5FA, hi: 0x1F64F },
+    Range { lo: 0x1F680, hi: 0x1F6C5 },    Range { lo: 0x1F6CB, hi: 0x1F6D2 },    Range { lo: 0x1F6D5, hi: 0x1F6D8 },    Range { lo: 0x1F6DC, hi: 0x1F6E5 },
+    Range { lo: 0x1F6E9, hi: 0x1F6E9 },    Range { lo: 0x1F6EB, hi: 0x1F6EC },    Range { lo: 0x1F6F0, hi: 0x1F6F0 },    Range { lo: 0x1F6F3, hi: 0x1F6FC },
+    Range { lo: 0x1F7E0, hi: 0x1F7EB },    Range { lo: 0x1F7F0, hi: 0x1F7F0 },    Range { lo: 0x1F90C, hi: 0x1F93A },    Range { lo: 0x1F93C, hi: 0x1F945 },
+    Range { lo: 0x1F947, hi: 0x1F9FF },    Range { lo: 0x1FA70, hi: 0x1FA7C },    Range { lo: 0x1FA80, hi: 0x1FA8A },    Range { lo: 0x1FA8E, hi: 0x1FAC6 },    Range { lo: 0x1FAC8, hi: 0x1FAC8 },
+    Range { lo: 0x1FACD, hi: 0x1FADC },    Range { lo: 0x1FADF, hi: 0x1FAEA },    Range { lo: 0x1FAEF, hi: 0x1FAF8 },
+]
+priv fn in_ranges(cp: u32, ranges: [Range]) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cp < ranges[mid].lo {
+            hi = mid
+        } else if cp > ranges[mid].hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_extended_pictographic(cp: u32) -> bool {
+    in_ranges(cp, EP_RANGES)
+}
+
+/// The utf8proc character width the C++ program measures with, applied on top of `std`'s.
+priv fn char_columns(c: std.text.Char) -> u64 {
+    let cp: u32 = c
+    if cp < 0x80 {
+        return if cp >= 0x20 && cp != 0x7F { 1 } else { 0 }
+    }
+    let w = std.text.char_width(c)
+    if w == 1 {
+        if in_ranges(cp, WIDTH_ZERO_RANGES) {
+            return 0
+        }
+        return 1
+    }
+    if w == 0 {
+        if in_ranges(cp, WIDTH_ONE_FROM_ZERO) {
+            return 1
+        }
+        return 0
+    }
+    if in_ranges(cp, WIDTH_ONE_FROM_TWO) {
+        return 1
+    }
+    w
+}
+
+/// The byte after the escape sequence at `pos`.
+priv fn escape_end(s: str, pos: u64) -> u64 {
+    let len = s.len()
+    let i = pos + 1
+    if i >= len { return len }
+    let kind = s.byte(i)
+    i += 1
+    if kind == '[' {
+        // CSI: up to its final byte.
+        while i < len {
+            let b = s.byte(i)
+            i += 1
+            if b >= 0x40 && b <= 0x7E { return i }
+        }
+        return len
+    }
+    if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        // OSC, DCS and the like: up to BEL or ST.
+        while i < len {
+            let b = s.byte(i)
+            i += 1
+            if b == 7 { return i }
+            if b == 27 && i < len && s.byte(i) == 92 { return i + 1 }
+        }
+        return len
+    }
+    i
+}
+
+/// The bytes of the box-drawing character or private-use icon at `pos`, or 0 for anything else. Most of
+/// the box that isn't ASCII is one of these: always one column, and never part of a longer grapheme.
+priv fn plain_symbol(s: str, pos: u64) -> u64 {
+    if pos + 2 >= s.len() { return 0 }
+    let first = s.byte(pos)
+    let second = s.byte(pos + 1)
+    let plain = match first {
+        0xE2 => second == 0x94 || second == 0x95 || second == 0x96 && s.byte(pos + 2) < 0xA0, // U+2500 to U+259F
+        0xEE => true, // U+E000 to U+EFFF
+        0xEF => second < 0xA4, // U+F000 to U+F8FF
+        0xF3 => second == 0xB0 || second == 0xB1, // U+F0000 to U+F1FFF
+        _ => false,
+    }
+    if !plain { 0 } else if first == 0xF3 { 4 } else { 3 }
+}
+
+/// Whether what comes at `pos` can't combine with the character before it.
+priv fn starts_anew(s: str, pos: u64) -> bool {
+    pos == s.len() || s.byte(pos) < 0x80 || plain_symbol(s, pos) > 0
+}
+
+/// One grapheme or ANSI escape at `pos`: its columns and the byte after it.
+priv fn next_display_width(s: str, pos: u64) -> (u64, u64) {
+    let first = s.byte(pos)
+    if first == 27 {
+        return (0, escape_end(s, pos))
+    }
+    if first < 0x80 && starts_anew(s, pos + 1) {
+        let w: u64 = if first >= 0x20 && first != 0x7F { 1 } else { 0 }
+        return (w, pos + 1)
+    }
+    let symbol = if first < 0x80 { 0 } else { plain_symbol(s, pos) }
+    if symbol > 0 && starts_anew(s, pos + symbol) { return (1, pos + symbol) }
+    let cluster_end = std.text.next_grapheme_bytes(s, pos)
+    let first_dec = std.text.decode_char_bounded(s, pos, cluster_end)
+    let first_cp: u32 = first_dec.c
+    let width: u64 = char_columns(first_dec.c)
+    let previous: u32 = first_cp
+    let p = pos + first_dec.len
+    while p < cluster_end {
+        let dec = std.text.decode_char_bounded(s, p, cluster_end)
+        let next_cp: u32 = dec.c
+        if (next_cp == 0xFE0F && is_extended_pictographic(previous)) || next_cp == 0x20E3 || (next_cp >= 0x1F1E6 && next_cp <= 0x1F1FF) {
+            width = 2
+        } else {
+            let w = char_columns(dec.c)
+            if w > width {
+                width = w
+            }
+        }
+        previous = next_cp
+        p += dec.len
+    }
+    (width, cluster_end)
+}
+
+/// The terminal columns `s` takes; escapes count zero.
+pub fn width(s: str) -> u64 {
+    let total: u64 = 0
+    let pos: u64 = 0
+    let len = s.len()
+    while pos < len {
+        let b = s.byte(pos)
+        // Pure-ASCII runs need no grapheme segmentation or per-character call.
+        if b < 0x80 && b != 27 && (pos + 1 == len || s.byte(pos + 1) < 0x80) {
+            while pos < len {
+                let c = s.byte(pos)
+                if c >= 0x80 || c == 27 {
+                    break
+                }
+                if pos + 1 < len && s.byte(pos + 1) >= 0x80 {
+                    break
+                }
+                if c >= 0x20 && c != 0x7F {
+                    total += 1
+                }
+                pos += 1
+            }
+            continue
+        }
+        let step = next_display_width(s, pos)
+        total += step.0
+        pos = step.1
+    }
+    total
+}
+
+/// Cuts `s` to `max` columns, marking the loss with an ellipsis.
+pub fn truncate(s: str, max: u64) -> str {
+    if max == 0 {
+        return ""
+    }
+    let width: u64 = 0
+    let cut: u64 = 0
+    let pos: u64 = 0
+    let len = s.len()
+    while pos < len {
+        let step = next_display_width(s, pos)
+        pos = step.1
+        width += step.0
+        if width > max {
+            let out = std.text.with_capacity(cut + 7)
+            if cut > 0 {
+                std.text.push(mut out, s[0..cut])
+            }
+            std.text.push(mut out, "…")
+            if std.text.find_byte_in(s, 0, cut, 27) < cut {
+                std.text.push(mut out, "\x1b[0m")
+            }
+            return out
+        }
+        if width < max {
+            cut = pos
+        }
+    }
+    s.clone()
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+priv fn line_width(prefix: [u64], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return 0
+    }
+    prefix[end] - prefix[start] + end - start - 1
+}
+
+priv fn join_words(words: [view str], start: u64, end: u64) -> str {
+    if start >= end {
+        return ""
+    }
+    let cap: u64 = end - start - 1
+    for idx in start..end {
+        cap += words[idx].len()
+    }
+    let out = std.text.with_capacity(cap)
+    let first = true
+    for idx in start..end {
+        if !first {
+            std.text.push(mut out, " ")
+        }
+        first = false
+        std.text.push(mut out, words[idx])
+    }
+    out
+}
+
+/// Word-wraps to `max` columns, breaking tokens that can't fit; `0` never wraps.
+pub fn wrap(s: str, max: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if max == 0 {
+        lines.push(s.clone())
+        return lines
+    }
+    let ellipsis = "…"
+    let words: Vec<view str> = []
+    let word_widths: Vec<u64> = []
+    let len = s.len()
+    let pos: u64 = 0
+    while pos < len {
+        while pos < len && is_space(s.byte(pos)) {
+            pos += 1
+        }
+        let start = pos
+        let w: u64 = 0
+        while pos < len && !is_space(s.byte(pos)) {
+            let before = pos
+            let columns: u64 = 0
+            let b = s.byte(pos)
+            if b < 0x80 && b != 27 && (pos + 1 == len || s.byte(pos + 1) < 0x80) {
+                columns = if b >= 0x20 && b != 0x7F { 1 } else { 0 }
+                pos += 1
+            } else {
+                let step = next_display_width(s, pos)
+                columns = step.0
+                pos = step.1
+            }
+            if w + columns > max {
+                if w > 0 {
+                    words.push(move s[start..before])
+                    word_widths.push(w)
+                }
+                start = before
+                w = 0
+            }
+            if columns > max {
+                words.push(move ellipsis[0..ellipsis.len()])
+                word_widths.push(1)
+                start = pos
+            } else {
+                w += columns
+            }
+        }
+        if pos > start {
+            words.push(move s[start..pos])
+            word_widths.push(w)
+        }
+    }
+    let count = words.len()
+    if count == 0 {
+        return lines
+    }
+    let prefix: Vec<u64> = Vec.with_capacity(count + 1)
+    prefix.push(0)
+    for idx in 0..count {
+        let prev = prefix[idx]
+        prefix.push(prev + word_widths[idx])
+    }
+    let greedy_breaks: Vec<u64> = []
+    greedy_breaks.push(0)
+    let current: u64 = 0
+    for idx in 0..count {
+        let sep: u64 = if current > 0 { 1 } else { 0 }
+        let added = word_widths[idx] + sep
+        if current > 0 && current + added > max {
+            greedy_breaks.push(idx)
+            current = word_widths[idx]
+        } else {
+            current += added
+        }
+    }
+    let num_lines = greedy_breaks.len()
+    if num_lines == 1 {
+        lines.push(join_words(words, 0, count))
+        return lines
+    }
+    if num_lines == 2 {
+        let best_break: u64 = 1
+        let best_diff: u64 = std.u64.MAX
+        for bp in 1..count {
+            let first_w = line_width(prefix, 0, bp)
+            let second_w = line_width(prefix, bp, count)
+            if first_w > max || second_w > max {
+                continue
+            }
+            let diff: u64 = if first_w > second_w { first_w - second_w } else { second_w - first_w }
+            if diff < best_diff {
+                best_diff = diff
+                best_break = bp
+            }
+        }
+        lines.push(join_words(words, 0, best_break))
+        lines.push(join_words(words, best_break, count))
+        return lines
+    }
+    let total_width = line_width(prefix, 0, count)
+    let target_width = (total_width + num_lines - 1) / num_lines
+    let current_line = ""
+    let current_width: u64 = 0
+    let lines_left = num_lines
+    for idx in 0..count {
+        let sep: u64 = if current_width > 0 { 1 } else { 0 }
+        let width_if_added = current_width + word_widths[idx] + sep
+        let remaining = line_width(prefix, idx, count)
+        let avg_remaining: u64 = if lines_left > 0 { (remaining + lines_left - 1) / lines_left } else { 0 }
+        let should_break = !current_line.is_empty() && (width_if_added > max || (current_width >= target_width && lines_left > 1 && remaining >= avg_remaining))
+        if should_break {
+            lines.push(current_line)
+            current_line = std.text.with_capacity(16)
+            current_width = 0
+            if lines_left > 0 {
+                lines_left -= 1
+            }
+        }
+        if !current_line.is_empty() {
+            std.text.push(mut current_line, " ")
+            current_width += 1
+        }
+        std.text.push(mut current_line, words[idx])
+        current_width += word_widths[idx]
+    }
+    if !current_line.is_empty() {
+        lines.push(current_line)
+    }
+    lines
+}
+
+/// `s` in `color`, reset afterwards; `White` is the unstyled text.
+pub fn paint(s: str, color: drac.Color) -> str {
+    let code = match color {
+        .Black => "\x1b[38;5;0m",
+        .Red => "\x1b[38;5;1m",
+        .Green => "\x1b[38;5;2m",
+        .Yellow => "\x1b[38;5;3m",
+        .Blue => "\x1b[38;5;4m",
+        .Magenta => "\x1b[38;5;5m",
+        .Cyan => "\x1b[38;5;6m",
+        .White => return s.clone(),
+        .Gray => "\x1b[38;5;8m",
+        .BrightRed => "\x1b[38;5;9m",
+        .BrightGreen => "\x1b[38;5;10m",
+        .BrightYellow => "\x1b[38;5;11m",
+        .BrightBlue => "\x1b[38;5;12m",
+        .BrightMagenta => "\x1b[38;5;13m",
+        .BrightCyan => "\x1b[38;5;14m",
+        .BrightWhite => "\x1b[38;5;15m",
+    }
+    let out = std.text.with_capacity(s.len() + code.len() + 4)
+    std.text.push(mut out, code)
+    std.text.push(mut out, s)
+    std.text.push(mut out, "\x1b[0m")
+    out
+}
+
+/// The palette index, 0 to 15.
+pub fn color_index(c: drac.Color) -> u8 {
+    match c {
+        .Black => 0
+        .Red => 1
+        .Green => 2
+        .Yellow => 3
+        .Blue => 4
+        .Magenta => 5
+        .Cyan => 6
+        .White => 7
+        .Gray => 8
+        .BrightRed => 9
+        .BrightGreen => 10
+        .BrightYellow => 11
+        .BrightBlue => 12
+        .BrightMagenta => 13
+        .BrightCyan => 14
+        .BrightWhite => 15
+    }
+}
+
+/// The colour named `name`, in any case.
+pub fn color_named(name: str) -> Option<drac.Color> {
+    if std.text.eq_ignore_ascii_case(name, "black") {
+        return .Some(drac.Color.Black)
+    }
+    if std.text.eq_ignore_ascii_case(name, "red") {
+        return .Some(drac.Color.Red)
+    }
+    if std.text.eq_ignore_ascii_case(name, "green") {
+        return .Some(drac.Color.Green)
+    }
+    if std.text.eq_ignore_ascii_case(name, "yellow") {
+        return .Some(drac.Color.Yellow)
+    }
+    if std.text.eq_ignore_ascii_case(name, "blue") {
+        return .Some(drac.Color.Blue)
+    }
+    if std.text.eq_ignore_ascii_case(name, "magenta") {
+        return .Some(drac.Color.Magenta)
+    }
+    if std.text.eq_ignore_ascii_case(name, "cyan") {
+        return .Some(drac.Color.Cyan)
+    }
+    if std.text.eq_ignore_ascii_case(name, "white") {
+        return .Some(drac.Color.White)
+    }
+    if std.text.eq_ignore_ascii_case(name, "gray") {
+        return .Some(drac.Color.Gray)
+    }
+    if std.text.eq_ignore_ascii_case(name, "brightred") {
+        return .Some(drac.Color.BrightRed)
+    }
+    if std.text.eq_ignore_ascii_case(name, "brightgreen") {
+        return .Some(drac.Color.BrightGreen)
+    }
+    if std.text.eq_ignore_ascii_case(name, "brightyellow") {
+        return .Some(drac.Color.BrightYellow)
+    }
+    if std.text.eq_ignore_ascii_case(name, "brightblue") {
+        return .Some(drac.Color.BrightBlue)
+    }
+    if std.text.eq_ignore_ascii_case(name, "brightmagenta") {
+        return .Some(drac.Color.BrightMagenta)
+    }
+    if std.text.eq_ignore_ascii_case(name, "brightcyan") {
+        return .Some(drac.Color.BrightCyan)
+    }
+    if std.text.eq_ignore_ascii_case(name, "brightwhite") {
+        return .Some(drac.Color.BrightWhite)
+    }
+    .None
+}

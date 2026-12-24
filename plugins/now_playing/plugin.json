@@ -1,0 +1,7 @@
+{
+  "name": "now_playing",
+  "description": "Provides currently playing media information (MPRIS over D-Bus, MediaRemote on macOS, media sessions on Windows)",
+  "type": "info_provider",
+  "platforms": ["linux", "darwin", "windows"],
+  "early_start": true
+}

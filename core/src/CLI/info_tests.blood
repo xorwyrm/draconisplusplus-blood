@@ -1,0 +1,252 @@
+/// Port of core/tests/test_collection_selection.cpp: selection from a template or layout,
+/// readout states, and the flat key-value map.
+namespace draconis.info
+
+priv fn test_row(key: str) -> draconis.config.LayoutRow {
+    draconis.config.LayoutRow { key: key.clone(), label: .None, icon: .None, color: .White, auto_wrap: false }
+}
+
+test "custom layouts collect only requested core fields and normalize case" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let cfg = draconis.config.Config.default_for("Bit")
+        cfg.plugins_enabled = false
+        let rows: Vec<draconis.config.LayoutRow> = [test_row("DATE")]
+        cfg.layout = [draconis.config.LayoutGroup { name: "fixture", rows: rows }]
+        let cache = drac.cache.Cache.open(true)
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        let info = collect(mut cache, mut plugins, cfg, "", false)
+        if info.date is .Value(v) {
+            assert v.len() > 0
+        } else {
+            assert false
+        }
+        assert info.cpu is .Skipped
+        assert info.host is .Skipped
+        assert info.shell is .Skipped
+        // Linux row icons depend on the distro, so os_id forces the OS probe.
+        if std.os.target() is .Linux {
+            if info.os is .Skipped {
+                assert false
+            }
+        } else {
+            assert info.os is .Skipped
+        }
+    }
+}
+
+test "compact selection takes precedence over the layout" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let cfg = draconis.config.Config.default_for("Bit")
+        cfg.plugins_enabled = false
+        let rows: Vec<draconis.config.LayoutRow> = [test_row("date"), test_row("host")]
+        cfg.layout = [draconis.config.LayoutGroup { name: "fixture", rows: rows }]
+        let cache = drac.cache.Cache.open(true)
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        let info = collect(mut cache, mut plugins, cfg, "literal", false)
+        assert info.date is .Skipped
+        assert info.host is .Skipped
+        assert info.os is .Skipped
+        assert info.readings.len() == 0
+    }
+}
+
+test "compact template requests exact fields only" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let cfg = draconis.config.Config.default_for("Bit")
+        cfg.plugins_enabled = false
+        let cache = drac.cache.Cache.open(true)
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        let info = collect(mut cache, mut plugins, cfg, "{host}|{cpu}", false)
+        assert !(info.host is .Skipped)
+        assert !(info.cpu is .Skipped)
+        assert info.date is .Skipped
+        assert info.os is .Skipped
+        assert info.kernel is .Skipped
+        // Compact keys are exact, not case-folded.
+        let info2 = collect(mut cache, mut plugins, cfg, "{HOST}", false)
+        assert info2.host is .Skipped
+    }
+}
+
+test "full collection overrides selection" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let cfg = draconis.config.Config.default_for("Bit")
+        cfg.plugins_enabled = false
+        let cache = drac.cache.Cache.open(true)
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        let info = collect(mut cache, mut plugins, cfg, "literal", true)
+        if info.date is .Value(v) {
+            assert v.len() > 0
+        } else {
+            assert false
+        }
+        if info.kernel is .Value(v) {
+            assert v.len() > 0
+        } else {
+            assert false
+        }
+        assert !(info.cpu is .Skipped)
+    }
+}
+
+test "packages stay skipped with no manager enabled" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let cfg = draconis.config.Config.default_for("Bit")
+        cfg.plugins_enabled = false
+        let cache = drac.cache.Cache.open(true)
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        let info = collect(mut cache, mut plugins, cfg, "", true)
+        assert info.packages is .Skipped
+    }
+}
+
+test "a de row also asks for the window manager" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let cfg = draconis.config.Config.default_for("Bit")
+        cfg.plugins_enabled = false
+        let rows: Vec<draconis.config.LayoutRow> = [test_row("DE")]
+        cfg.layout = [draconis.config.LayoutGroup { name: "session", rows: rows }]
+        let cache = drac.cache.Cache.open(true)
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        let info = collect(mut cache, mut plugins, cfg, "", false)
+        assert !(info.desktop is .Skipped)
+        assert !(info.window_manager is .Skipped)
+    }
+}
+
+test "trademark symbols are replaced with their unicode forms" {
+    assert replace_trademarks("Intel(R) Core(TM) i7") == "Intel® Core™ i7"
+    assert replace_trademarks("AMD Ryzen 9") == "AMD Ryzen 9"
+    assert replace_trademarks("(TM)(R)(TM)") == "™®™"
+}
+
+test "provider selection keys match ids and aliases" {
+    let alias_weather: Vec<str> = ["weather"]
+    let alias_playing: Vec<str> = ["playing"]
+    let layout_key: Vec<str> = ["plugin.now_playing.track"]
+    let compact_key: Vec<str> = ["plugin_probe_with_underscores_field_with_underscores"]
+    let unrelated: Vec<str> = ["plugin.other"]
+    assert matches_provider(alias_weather, "weather")
+    assert matches_provider(alias_playing, "now_playing")
+    assert matches_provider(layout_key, "now_playing")
+    assert matches_provider(compact_key, "probe_with_underscores")
+    assert !matches_provider(unrelated, "weather")
+    assert !matches_provider(alias_weather, "now_playing")
+}
+
+test "to_map is sorted and omits skipped, failed and zero values" {
+    let readings: Vec<drac.Reading> = [
+        drac.Reading {
+            id: "weather",
+            icon: "w",
+            label: "Weather",
+            fields: .Some([drac.FieldEntry { key: "temperature", value: .Int(21) }]),
+            value: .Some("21°C"),
+            error: .None,
+        },
+        drac.Reading {
+            id: "now_playing",
+            icon: "p",
+            label: "Playing",
+            fields: .None,
+            value: .Some("Song"),
+            error: .Some("oops"),
+        },
+    ]
+    let info = draconis.info.SystemInfo {
+        date: .Value("December 23rd"),
+        host: .Skipped,
+        kernel: .Skipped,
+        os: .Value(drac.OsInfo { name: "Arch Linux", version: "rolling", id: "arch" }),
+        memory: .Value(drac.Usage { used: 1073741824, total: 2147483648 }),
+        desktop: .Skipped,
+        window_manager: .Failed(drac.Error.new(.NotFound, "none")),
+        disk: .Skipped,
+        shell: .Skipped,
+        cpu: .Failed(drac.Error.new(.InternalError, "boom")),
+        cores: .Skipped,
+        gpu: .Skipped,
+        uptime: .Value(3661),
+        packages: .Value(0),
+        readings,
+    }
+    let pairs = to_map(info)
+    let expected_keys: Vec<str> = [
+        "date",
+        "memory_total_bytes",
+        "memory_used_bytes",
+        "os",
+        "os_id",
+        "os_name",
+        "os_version",
+        "playing",
+        "plugin_weather_temperature",
+        "ram",
+        "uptime",
+        "uptime_seconds",
+        "weather",
+    ]
+    assert pairs.len() == expected_keys.len()
+    for i in 0..pairs.len() {
+        assert pairs[i].key == expected_keys[i]
+    }
+    assert pairs[0].value == "December 23rd"
+    assert pairs[3].value == "Arch Linux rolling"
+    assert pairs[8].value == "21"
+    assert pairs[9].value == "1.00GiB/2.00GiB"
+    assert pairs[10].value == "1h 1m 1s"
+    assert pairs[11].value == "3661"
+    assert pairs[12].value == "21°C"
+    assert pairs[7].value == "Song"
+}
+
+test "provider ids and field names with underscores are preserved" {
+    let fields: Vec<drac.FieldEntry> = [
+        drac.FieldEntry { key: "field_with_underscores", value: .Int(7) },
+    ]
+    let readings: Vec<drac.Reading> = [
+        drac.Reading {
+            id: "probe_with_underscores",
+            icon: "",
+            label: "",
+            fields: .Some(fields),
+            value: .Some("7"),
+            error: .None,
+        },
+    ]
+    let info = draconis.info.SystemInfo { readings: readings }
+    let pairs = to_map(info)
+    assert pairs.len() == 1
+    assert pairs[0].key == "plugin_probe_with_underscores_field_with_underscores"
+    assert pairs[0].value == "7"
+}
+
+test "layout plugin rows ignore already loaded unrelated providers" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracinfo")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = draconis.config.Config.default_for("Bit")
+        let rows: Vec<draconis.config.LayoutRow> = [test_row("plugin.probe_with_underscores.field_with_underscores")]
+        cfg.layout = [draconis.config.LayoutGroup { name: "fixture", rows: rows }]
+        let cache = drac.cache.Cache.at(tmp.path())
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        plugins.load("vpn_info", mut cache)?
+        let info = collect(mut cache, mut plugins, cfg, "", false)
+        assert info.readings.len() == 0
+    }
+}
+
+test "disabling plugins prevents collection even if a manager is initialized" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracinfo")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = draconis.config.Config.default_for("Bit")
+        cfg.plugins_enabled = false
+        let cache = drac.cache.Cache.at(tmp.path())
+        let plugins = drac.host.Manager.new(drac.host.Options {})
+        plugins.load("vpn_info", mut cache)?
+        assert !draconis.info.needs_plugins(cfg, "{weather}", false)
+        let info = collect(mut cache, mut plugins, cfg, "{weather}", false)
+        assert info.readings.len() == 0
+    }
+}

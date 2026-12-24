@@ -1,0 +1,15 @@
+#!/bin/sh
+# The C compiler for `./build.sh --target windows-x64` on Linux or macOS:
+#
+#   xwin --accept-license splat --output ~/xwin     # Microsoft's headers and libraries, under its license
+#   BLOOD_CC=$PWD/tools/windows-clang XWIN=~/xwin ./build.sh --target windows-x64 out
+#
+# Needs clang and lld-link. CLANG names another clang for Windows, such as one that Nix hasn't wrapped.
+case " $* " in *windows-msvc*) ;; *) exec clang "$@" ;; esac
+clang=${CLANG:-clang}
+libraries="-L$XWIN/crt/lib/x86_64 -L$XWIN/sdk/lib/um/x86_64 -L$XWIN/sdk/lib/ucrt/x86_64"
+case " $* " in *" -c "* | *" -E "* | *" -S "* | *" -fsyntax-only "*) libraries= ;; esac
+# shellcheck disable=SC2086
+exec "$clang" -Qunused-arguments $libraries -isystem "$("$clang" -print-resource-dir)/include" \
+    -isystem "$XWIN/crt/include" -isystem "$XWIN/sdk/include/ucrt" -isystem "$XWIN/sdk/include/um" \
+    -isystem "$XWIN/sdk/include/shared" "$@"

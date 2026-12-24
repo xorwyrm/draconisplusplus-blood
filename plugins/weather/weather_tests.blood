@@ -1,0 +1,83 @@
+/// Port of plugins/tests/test_weather_cache.cpp: cache identity and cache roundtrip.
+namespace weather
+
+test "weather cache identity changes with units and coordinates" {
+    let config = WeatherConfig {
+        enabled: true,
+        provider: .OpenMeteo,
+        units: .Metric,
+        coords: .Some(Coords { lat: 51.5, lon: -0.1 }),
+        city: .None,
+        api_key: .None,
+    }
+    let initial = cache_identity(config)
+    config.units = .Imperial
+    let imperial = cache_identity(config)
+    assert imperial != initial
+    config.coords = .Some(Coords { lat: 42.0, lon: -0.1 })
+    let moved = cache_identity(config)
+    assert moved != imperial
+    config.units = .Metric
+    config.coords = .Some(Coords { lat: 51.5, lon: -0.1 })
+    assert cache_identity(config) == initial
+}
+
+test "weather cache entry is keyed by the weather cache identity" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let config = WeatherConfig {
+            enabled: true,
+            provider: .OpenMeteo,
+            units: .Metric,
+            coords: .Some(Coords { lat: 51.5, lon: -0.1 }),
+            city: .None,
+            api_key: .None,
+        }
+        let initial = cache_identity(config)
+        let dir = std.test.TempDir.with_prefix("weather-key-test")?
+        let cache = drac.cache.Cache.at(dir.path())
+        let seed = WeatherData {
+            temperature: .Some(21.0),
+            description: .None,
+            location: .None,
+            units: .Metric,
+        }
+        cache.put<WeatherData>(initial, seed, drac.cache.Policy { place: .Persistent, ttl_s: .Some(600) })
+        config.units = .Imperial
+        let imperial_key = cache_identity(config)
+        assert cache.get<WeatherData>(imperial_key, drac.cache.Policy { place: .Persistent, ttl_s: .None }).is_none()
+        let hit = cache.get<WeatherData>(initial, drac.cache.Policy { place: .Persistent, ttl_s: .None })
+        assert hit.is_some()
+        if hit is .Some(data) {
+            assert data.temperature.is_some()
+            if data.temperature is .Some(t) {
+                assert t == 21.0
+            }
+        }
+        dir.close_quiet()
+    }
+}
+
+priv fn refusal(r: Result<WeatherData, drac.Error>) -> str {
+    match r {
+        .Ok(_) => "a reading",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "error replies are failures, not weather" {
+    assert refusal(try wf_openmeteo_reading(400, "{\"error\":true,\"reason\":\"Latitude must be in range\"}", .Imperial)) == "OpenMeteo API error: Latitude must be in range"
+    assert refusal(try wf_openmeteo_reading(200, "{\"latitude\":51.5}", .Metric)) == "No current weather in the OpenMeteo response"
+    assert refusal(try wf_openmeteo_reading(502, "<html>Bad Gateway</html>", .Metric)) == "OpenMeteo returned HTTP 502"
+    assert refusal(try wf_metno_reading(403, "Forbidden", .Metric)) == "Met.no returned HTTP 403"
+    assert refusal(try wf_metno_reading(200, "{\"properties\":{\"timeseries\":[{\"data\":{}}]}}", .Metric)) == "No current weather in the Met.no response"
+    assert refusal(try wf_owm_reading(404, "{\"cod\":\"404\",\"message\":\"city not found\"}", .Metric)) == "OpenWeatherMap API error (404): city not found"
+    assert refusal(try wf_owm_reading(401, "{\"cod\":401,\"message\":\"Invalid API key\"}", .Metric)) == "OpenWeatherMap API error (401): Invalid API key"
+    assert refusal(try wf_owm_reading(200, "{}", .Metric)) == "No current weather in the OpenWeatherMap response"
+}
+
+test "a temperature just below zero has no minus sign" {
+    let data = wf_openmeteo_reading(200, "{\"current_weather\":{\"temperature\":-0.3,\"weathercode\":3}}", .Metric)?
+    let plugin = Plugin.create()
+    plugin.data = .Some(data)
+    assert plugin.display_value()? == "0°C, overcast"
+}

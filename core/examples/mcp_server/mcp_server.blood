@@ -1,0 +1,804 @@
+/// The C++ `mcp_server` example: Draconis++ system information over the MCP stdio protocol.
+namespace mcp_server
+
+priv const SERVER_NAME: str = "Draconis++ MCP Server"
+priv const SERVER_VERSION: str = "0.1.0"
+priv const PROTOCOL_VERSION: str = "2025-06-18"
+
+// ---- Response shapes (the C++ structs' JSON) ----------------------------------------------------
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ResourceUsage {
+    used_bytes: u64
+    total_bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SystemInfoResponse {
+    @std.Json(omit_empty: true)
+    operating_system: Option<drac.OsInfo> = .None
+    @std.Json(omit_empty: true)
+    kernel_version: Option<str> = .None
+    @std.Json(omit_empty: true)
+    host: Option<str> = .None
+    @std.Json(omit_empty: true)
+    shell: Option<str> = .None
+    @std.Json(omit_empty: true)
+    desktop_env: Option<str> = .None
+    @std.Json(omit_empty: true)
+    window_mgr: Option<str> = .None
+    @std.Json(omit_empty: true)
+    cpu_model: Option<str> = .None
+    @std.Json(omit_empty: true)
+    cpu_cores: Option<drac.CpuCores> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HardwareInfoResponse {
+    @std.Json(omit_empty: true)
+    cpu_model: Option<str> = .None
+    @std.Json(omit_empty: true)
+    cpu_cores: Option<drac.CpuCores> = .None
+    @std.Json(omit_empty: true)
+    gpu_model: Option<str> = .None
+    @std.Json(omit_empty: true)
+    mem_info: Option<ResourceUsage> = .None
+    @std.Json(omit_empty: true)
+    disk_usage: Option<ResourceUsage> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NetworkInterfaceResponse {
+    name: str
+    @std.Json(omit_empty: true)
+    ipv4_address: Option<str> = .None
+    @std.Json(omit_empty: true)
+    ipv6_address: Option<str> = .None
+    @std.Json(omit_empty: true)
+    mac_address: Option<str> = .None
+    is_up: bool
+    is_loopback: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NetworkInfoResponse {
+    @std.Json(omit_empty: true)
+    interfaces: Option<Vec<NetworkInterfaceResponse>> = .None
+    @std.Json(omit_empty: true)
+    primary_interface: Option<NetworkInterfaceResponse> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Resolution {
+    width: u64
+    height: u64
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DisplayInfoResponse {
+    id: u64
+    resolution: Resolution
+    refresh_rate: f64
+    is_primary: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DisplayInfoList {
+    @std.Json(omit_empty: true)
+    displays: Option<Vec<DisplayInfoResponse>> = .None
+    @std.Json(omit_empty: true)
+    primary_display: Option<DisplayInfoResponse> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UptimeInfoResponse {
+    seconds: u32
+    formatted: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ComprehensiveInfo {
+    system: SystemInfoResponse
+    hardware: HardwareInfoResponse
+    network: NetworkInfoResponse
+    display: DisplayInfoList
+    uptime: UptimeInfoResponse
+    @std.Json(omit_empty: true)
+    packages: Option<std.json.Value> = .None
+}
+
+priv struct ToolResponse {
+    result: std.json.Value
+    is_error: bool
+}
+
+priv struct ToolParam {
+    name: str
+    description: str
+    param_type: str = "string"
+    required: bool = false
+}
+
+// ---- JSON value helpers -------------------------------------------------------------------------
+
+priv fn vstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn vbool(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn json_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Number { .. } => "double",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+/// Serializes `data` and reads it back into a generic JSON value, as the C++ `serializeToJson` does.
+priv fn to_json_value<T: std.Json>(data: T) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(std.json.encode(data))?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn make_success<T: std.Json>(data: T) -> std.json.Value {
+    match to_json_value(data) {
+        .Some(v) => {
+            let o = std.json.object()
+            o.push("data", v)
+            o.finish()
+        },
+        .None => {
+            let o = std.json.object()
+            o.push("error", vstr("Failed to serialize result"))
+            o.finish()
+        },
+    }
+}
+
+/// `{"error": {"message": message, "code": code}}`, the C++ `makeErrorResult`.
+priv fn make_error_result(message: str, code: i64) -> std.json.Value {
+    let err = std.json.object()
+    err.push("message", vstr(message))
+    err.push("code", std.json.Value.from_i64(code))
+    let o = std.json.object()
+    o.push("error", err.finish())
+    o.finish()
+}
+
+priv fn error_tool(message: str) -> ToolResponse {
+    ToolResponse { result: make_error_result(message, -1), is_error: true }
+}
+
+priv fn success_tool<T: std.Json>(data: T) -> ToolResponse {
+    ToolResponse { result: make_success(data), is_error: false }
+}
+
+// ---- System readouts ----------------------------------------------------------------------------
+
+priv fn usage_response(u: drac.Usage) -> ResourceUsage {
+    ResourceUsage { used_bytes: u.used, total_bytes: u.total }
+}
+
+priv fn net_interface_response(n: drac.NetInterface) -> NetworkInterfaceResponse {
+    NetworkInterfaceResponse {
+        name: n.name.clone(),
+        ipv4_address: n.ipv4.clone(),
+        ipv6_address: n.ipv6.clone(),
+        mac_address: n.mac.clone(),
+        is_up: n.is_up,
+        is_loopback: n.is_loopback,
+    }
+}
+
+priv fn display_info_response(d: drac.DisplayInfo) -> DisplayInfoResponse {
+    DisplayInfoResponse {
+        id: d.id,
+        resolution: Resolution { width: d.width, height: d.height },
+        refresh_rate: d.refresh_hz,
+        is_primary: d.is_primary,
+    }
+}
+
+priv fn format_uptime(seconds: u32) -> str {
+    let hours = seconds / 3600
+    let minutes = (seconds % 3600) / 60
+    let remaining = seconds % 60
+    "${hours}h ${minutes}m ${remaining}s"
+}
+
+/// Package counts as a JSON object with sorted keys, matching the C++ `std::map`.
+priv fn sorted_counts(counts: Map<str, u64>) -> std.json.Value {
+    let keys = counts.keys()
+    keys.sort()
+    let o = std.json.object()
+    for key in keys {
+        let n = counts.get_str(key) ?? 0
+        o.push(key, std.json.Value.from_u64(n))
+    }
+    o.finish()
+}
+
+// ---- Tool handlers ------------------------------------------------------------------------------
+
+priv fn cache_clear(mut cache: drac.cache.Cache) -> ToolResponse needs { std.sys.Fs, std.Log } {
+    let removed = cache.invalidate_all()
+    let message = "Removed $removed files."
+    success_tool(message)
+}
+
+priv fn system_info(mut cache: drac.cache.Cache) -> ToolResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, drac.libc.Sys } {
+    let info = SystemInfoResponse {}
+    match (try drac.system.get_operating_system(mut cache)) {
+        .Ok(v) => { info.operating_system = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_kernel_version(mut cache)) {
+        .Ok(v) => { info.kernel_version = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_host(mut cache)) {
+        .Ok(v) => { info.host = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_shell(mut cache)) {
+        .Ok(v) => { info.shell = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_desktop_environment(mut cache)) {
+        .Ok(v) => { info.desktop_env = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_window_manager(mut cache)) {
+        .Ok(v) => { info.window_mgr = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_cpu_model(mut cache)) {
+        .Ok(v) => { info.cpu_model = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_cpu_cores(mut cache)) {
+        .Ok(v) => { info.cpu_cores = .Some(v) },
+        .Err(_) => {},
+    }
+    success_tool(info)
+}
+
+priv fn hardware_info(mut cache: drac.cache.Cache) -> ToolResponse needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } {
+    let info = HardwareInfoResponse {}
+    match (try drac.system.get_cpu_model(mut cache)) {
+        .Ok(v) => { info.cpu_model = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_cpu_cores(mut cache)) {
+        .Ok(v) => { info.cpu_cores = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_gpu_model(mut cache)) {
+        .Ok(v) => { info.gpu_model = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_mem_info(mut cache)) {
+        .Ok(v) => { info.mem_info = .Some(usage_response(v)) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_disk_usage(mut cache)) {
+        .Ok(v) => { info.disk_usage = .Some(usage_response(v)) },
+        .Err(_) => {},
+    }
+    success_tool(info)
+}
+
+priv fn network_info(mut cache: drac.cache.Cache) -> ToolResponse needs { std.sys.Fs, std.sys.Clock, std.os.Libc, drac.libc.Sys } {
+    let info = NetworkInfoResponse {}
+    match (try drac.system.get_network_snapshot(mut cache)) {
+        .Ok(snapshot) => {
+            let interfaces = Vec.new<NetworkInterfaceResponse>()
+            for n in snapshot.interfaces {
+                interfaces.push(net_interface_response(n))
+            }
+            info.interfaces = .Some(interfaces)
+            if snapshot.primary_interface is .Some(p) {
+                info.primary_interface = .Some(net_interface_response(p))
+            }
+        },
+        .Err(_) => {},
+    }
+    success_tool(info)
+}
+
+priv fn display_info(mut cache: drac.cache.Cache) -> ToolResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } {
+    let list = match (try drac.system.get_outputs(mut cache)) {
+        .Ok(v) => v,
+        .Err(e) => return error_tool("Failed to get displays: ${e.message}"),
+    }
+    let info = DisplayInfoList {}
+    let displays = Vec.new<DisplayInfoResponse>()
+    for d in list {
+        displays.push(display_info_response(d))
+    }
+    info.displays = .Some(displays)
+    match (try drac.system.get_primary_output(mut cache)) {
+        .Ok(p) => { info.primary_display = .Some(display_info_response(p)) },
+        .Err(_) => {},
+    }
+    if list.is_empty() {
+        return error_tool("No displays found")
+    }
+    success_tool(info)
+}
+
+priv fn uptime_info() -> ToolResponse needs { drac.libc.Sys } {
+    let uptime = match (try drac.system.get_uptime()) {
+        .Ok(v) => v,
+        .Err(e) => return error_tool("Failed to get uptime: ${e.message}"),
+    }
+    let seconds = uptime.to_u32()
+    success_tool(UptimeInfoResponse { seconds, formatted: format_uptime(seconds) })
+}
+
+priv fn package_count(mut cache: drac.cache.Cache, args: Map<str, str>) -> ToolResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } {
+    let enabled = Vec.new<drac.packages.Manager>()
+    let use_all = true
+    match args.lookup_str("managers") {
+        .Some(text) => {
+            if !text.is_empty() {
+                use_all = false
+                let parts = text.split(",")
+                for part in parts {
+                    if drac.packages.Manager.from_name(part) is .Some(m) {
+                        if !enabled.contains(m) {
+                            enabled.push(m)
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if use_all {
+        for m in drac.packages.available() {
+            enabled.push(m)
+        }
+    }
+    if enabled.is_empty() {
+        return error_tool("No valid package managers specified or available")
+    }
+    let counts = match (try drac.packages.get_individual_counts(mut cache, enabled)) {
+        .Ok(v) => v,
+        .Err(e) => return error_tool("Failed to get package count: ${e.message}"),
+    }
+    success_tool(sorted_counts(counts))
+}
+
+priv fn comprehensive_info(mut cache: drac.cache.Cache) -> ToolResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } {
+    let info = ComprehensiveInfo {
+        system: SystemInfoResponse {},
+        hardware: HardwareInfoResponse {},
+        network: NetworkInfoResponse {},
+        display: DisplayInfoList {},
+        uptime: UptimeInfoResponse { seconds: 0, formatted: "" },
+        packages: .None,
+    }
+
+    match (try drac.system.get_operating_system(mut cache)) {
+        .Ok(v) => { info.system.operating_system = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_kernel_version(mut cache)) {
+        .Ok(v) => { info.system.kernel_version = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_host(mut cache)) {
+        .Ok(v) => { info.system.host = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_shell(mut cache)) {
+        .Ok(v) => { info.system.shell = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_desktop_environment(mut cache)) {
+        .Ok(v) => { info.system.desktop_env = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_window_manager(mut cache)) {
+        .Ok(v) => { info.system.window_mgr = .Some(v) },
+        .Err(_) => {},
+    }
+
+    match (try drac.system.get_cpu_model(mut cache)) {
+        .Ok(v) => { info.hardware.cpu_model = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_cpu_cores(mut cache)) {
+        .Ok(v) => { info.hardware.cpu_cores = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_gpu_model(mut cache)) {
+        .Ok(v) => { info.hardware.gpu_model = .Some(v) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_mem_info(mut cache)) {
+        .Ok(v) => { info.hardware.mem_info = .Some(usage_response(v)) },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_disk_usage(mut cache)) {
+        .Ok(v) => { info.hardware.disk_usage = .Some(usage_response(v)) },
+        .Err(_) => {},
+    }
+
+    match (try drac.system.get_network_snapshot(mut cache)) {
+        .Ok(snapshot) => {
+            let interfaces = Vec.new<NetworkInterfaceResponse>()
+            for n in snapshot.interfaces {
+                interfaces.push(net_interface_response(n))
+            }
+            info.network.interfaces = .Some(interfaces)
+            if snapshot.primary_interface is .Some(p) {
+                info.network.primary_interface = .Some(net_interface_response(p))
+            }
+        },
+        .Err(_) => {},
+    }
+
+    match (try drac.system.get_outputs(mut cache)) {
+        .Ok(list) => {
+            let displays = Vec.new<DisplayInfoResponse>()
+            for d in list {
+                displays.push(display_info_response(d))
+            }
+            info.display.displays = .Some(displays)
+        },
+        .Err(_) => {},
+    }
+    match (try drac.system.get_primary_output(mut cache)) {
+        .Ok(p) => { info.display.primary_display = .Some(display_info_response(p)) },
+        .Err(_) => {},
+    }
+
+    match (try drac.system.get_uptime()) {
+        .Ok(secs) => {
+            let seconds = secs.to_u32()
+            info.uptime = UptimeInfoResponse { seconds, formatted: format_uptime(seconds) }
+        },
+        .Err(_) => {},
+    }
+
+    match (try drac.packages.get_individual_counts(mut cache, drac.packages.available())) {
+        .Ok(counts) => { info.packages = .Some(sorted_counts(counts)) },
+        .Err(_) => {},
+    }
+
+    success_tool(info)
+}
+
+priv fn call_tool(name: str, args: Map<str, str>, mut cache: drac.cache.Cache) -> ToolResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } {
+    if name == "cache_clear" { return cache_clear(mut cache) }
+    if name == "system_info" { return system_info(mut cache) }
+    if name == "hardware_info" { return hardware_info(mut cache) }
+    if name == "package_count" { return package_count(mut cache, args) }
+    if name == "network_info" { return network_info(mut cache) }
+    if name == "display_info" { return display_info(mut cache) }
+    if name == "uptime" { return uptime_info() }
+    if name == "comprehensive_info" { return comprehensive_info(mut cache) }
+    error_tool("Tool not found: $name")
+}
+
+// ---- tools/list ---------------------------------------------------------------------------------
+
+priv fn tool_json(name: str, description: str, params: Vec<ToolParam>) -> std.json.Value {
+    let properties = std.json.object()
+    let required = std.buf.new<std.json.Value>()
+    for p in params {
+        let prop = std.json.object()
+        prop.push("title", vstr(p.name))
+        prop.push("type", vstr(p.param_type))
+        properties.push(p.name, prop.finish())
+        if p.required {
+            required.push(vstr(p.name))
+        }
+    }
+    let input_schema = std.json.object()
+    input_schema.push("type", vstr("object"))
+    input_schema.push("properties", properties.finish())
+    input_schema.push("required", .List { items: required })
+    input_schema.push("title", vstr("${name}Arguments"))
+
+    let data_prop = std.json.object()
+    data_prop.push("title", vstr("Data"))
+    data_prop.push("type", vstr("object"))
+    let error_prop = std.json.object()
+    error_prop.push("title", vstr("Error"))
+    error_prop.push("type", vstr("object"))
+    let output_properties = std.json.object()
+    output_properties.push("data", data_prop.finish())
+    output_properties.push("error", error_prop.finish())
+    let output_schema = std.json.object()
+    output_schema.push("type", vstr("object"))
+    output_schema.push("properties", output_properties.finish())
+    output_schema.push("title", vstr("${name}Output"))
+
+    let tool = std.json.object()
+    tool.push("name", vstr(name))
+    tool.push("description", vstr(description))
+    tool.push("inputSchema", input_schema.finish())
+    tool.push("outputSchema", output_schema.finish())
+    tool.finish()
+}
+
+priv fn tools_list() -> std.json.Value {
+    let tools = std.buf.new<std.json.Value>()
+    // Sorted by name, as the C++ `std::map` iterates.
+    tools.push(tool_json("cache_clear", "Clear all cached data", []))
+    tools.push(tool_json("comprehensive_info", "Get all system information at once (system, hardware, network, display, uptime, individual package counts)", []))
+    tools.push(tool_json("display_info", "Get display/monitor information", []))
+    tools.push(tool_json("hardware_info", "Get hardware information (CPU, GPU, memory, disk)", []))
+    tools.push(tool_json("network_info", "Get network interface information", []))
+    tools.push(tool_json(
+        "package_count",
+        "Get individual package counts from available package managers",
+        [ToolParam {
+            name: "managers",
+            description: "Comma-separated list of package managers to check (e.g., 'pacman,dpkg,cargo'). Omit this parameter to check all available package managers.",
+        }],
+    ))
+    tools.push(tool_json("system_info", "Get system information (OS, kernel, host, shell, desktop environment, window manager)", []))
+    tools.push(tool_json("uptime", "Get system uptime", []))
+    let o = std.json.object()
+    o.push("tools", .List { items: tools })
+    o.finish()
+}
+
+// ---- JSON-RPC -----------------------------------------------------------------------------------
+
+priv fn process_request(mut cache: drac.cache.Cache, method: str, params: std.json.Value) -> Result<std.json.Value, drac.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } {
+    if method == "initialize" {
+        let tools_caps = std.json.object()
+        tools_caps.push("listChanged", vbool(true))
+        let capabilities = std.json.object()
+        capabilities.push("tools", tools_caps.finish())
+        let server_info = std.json.object()
+        server_info.push("name", vstr(SERVER_NAME))
+        server_info.push("version", vstr(SERVER_VERSION))
+        let o = std.json.object()
+        o.push("protocolVersion", vstr(PROTOCOL_VERSION))
+        o.push("capabilities", capabilities.finish())
+        o.push("serverInfo", server_info.finish())
+        return .Ok(o.finish())
+    }
+
+    if method == "tools/list" {
+        return .Ok(tools_list())
+    }
+
+    if method == "tools/call" {
+        if !params.is_object() {
+            return .Err(drac.Error.new(.InvalidArgument, "Missing tool name"))
+        }
+        let name_val = try { params.get("name")? } catch { std.NotFound {} => return .Err(drac.Error.new(.InvalidArgument, "Missing tool name")) }
+        let tool_name = match name_val.as_str() {
+            .Some(s) => s,
+            .None => return .Err(drac.Error.new(.InternalError, "glz::generic get: expected string, but holds ${json_type_name(name_val)}")),
+        }
+
+        let known = tool_name == "cache_clear" || tool_name == "system_info" || tool_name == "hardware_info" || tool_name == "package_count" || tool_name == "network_info" || tool_name == "display_info" || tool_name == "uptime" || tool_name == "comprehensive_info"
+        if !known {
+            return .Err(drac.Error.new(.NotFound, "Tool not found: $tool_name"))
+        }
+
+        let arguments = Map.new<str, str>()
+        if params.get_view("arguments") is .Some(_) {
+            let args_val = try { params.get("arguments")? } catch { std.NotFound {} => std.json.Value.Null }
+            match args_val {
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        let key = keys.get(i).clone()
+                        let value = values.get(i).clone()
+                        match value {
+                            .Str { value: text } => arguments.insert(key, text),
+                            _ => return .Err(drac.Error.new(.InvalidArgument, "Argument '$key' must be a string")),
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        let response = call_tool(tool_name, arguments, mut cache)
+        let text = if response.result.is_str() {
+            response.result.as_str() ?? ""
+        } else {
+            response.result.encode()
+        }
+        let structured = std.json.object()
+        structured.push("result", response.result)
+        structured.push("isError", vbool(response.is_error))
+        let item = std.json.object()
+        item.push("type", vstr("text"))
+        item.push("text", vstr(text))
+        let content = std.buf.new<std.json.Value>()
+        content.push(item.finish())
+        let out = std.json.object()
+        out.push("structuredContent", structured.finish())
+        out.push("content", .List { items: content })
+        return .Ok(out.finish())
+    }
+
+    if method == "resources/list" {
+        let o = std.json.object()
+        o.push("resources", .List { items: std.buf.new<std.json.Value>() })
+        return .Ok(o.finish())
+    }
+
+    if method == "prompts/list" {
+        let o = std.json.object()
+        o.push("prompts", .List { items: std.buf.new<std.json.Value>() })
+        return .Ok(o.finish())
+    }
+
+    if method == "ping" || method == "notifications/initialized" {
+        return .Ok(std.json.object().finish())
+    }
+
+    .Err(drac.Error.new(.NotSupported, "Unknown method: $method"))
+}
+
+// ---- parse error context ------------------------------------------------------------------------
+
+priv fn first_non_space(src: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn token_for(v: std.json.Value) -> std.json.Token {
+    match v {
+        .Null => .Null,
+        .Bool { value } => if value { .True } else { .False },
+        .Number { .. } => .Number,
+        .Str { .. } => .Str,
+        .List { .. } => .OpenList,
+        .Object { .. } => .Open,
+    }
+}
+
+// ---- stdio transport ----------------------------------------------------------------------------
+
+priv fn write_response(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Failed to write response"),
+    }
+}
+
+priv fn report_internal_error(jsonrpc: str, id: Option<std.json.Value>, message: str, noisy: bool) needs { std.sys.Stdio } {
+    match id {
+        .Some(id_val) => {
+            let err = std.json.object()
+            err.push("code", std.json.Value.from_i64(-32603))
+            err.push("message", vstr("Internal error: $message"))
+            let response = std.json.object()
+            response.push("jsonrpc", vstr(jsonrpc))
+            response.push("id", id_val)
+            response.push("error", err.finish())
+            write_response(response.finish().encode())
+        },
+        .None => if noisy { std.sys.Stdio.eprintln("Internal error: $message") },
+    }
+}
+
+priv fn handle_line(line: [u8], mut cache: drac.cache.Cache) -> () needs { drac.Rt } {
+    if line.len() == 0 {
+        return
+    }
+    if first_non_space(line) >= line.len() {
+        std.sys.Stdio.eprintln("Failed to parse input: index ${line.len()}: no_read_input")
+        return
+    }
+    let request = try {
+        std.json.Value.parse_bytes(line)?
+    } catch {
+        b => {
+            std.sys.Stdio.eprintln("Failed to parse input: ${drac.glaze.detail(line, b)}")
+            return
+        },
+    }
+    if !request.is_object() {
+        let b = std.json.Bad { at: first_non_space(line), field: .None, expected: "an object", found: token_for(request) }
+        std.sys.Stdio.eprintln("Failed to parse input: ${drac.glaze.detail(line, b)}")
+        return
+    }
+
+    let id: Option<std.json.Value> = try {
+        .Some(request.get("id")?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+
+    let jsonrpc_val = try { request.get("jsonrpc")? } catch { std.NotFound {} => vstr("2.0") }
+    let jsonrpc = match jsonrpc_val.as_str() {
+        .Some(s) => s,
+        .None => {
+            report_internal_error("2.0", id, "glz::generic get: expected string, but holds ${json_type_name(jsonrpc_val)}", true)
+            return
+        },
+    }
+
+    let method_val = try { request.get("method")? } catch { std.NotFound {} => vstr("") }
+    let method = match method_val.as_str() {
+        .Some(s) => s,
+        .None => {
+            report_internal_error(jsonrpc, id, "glz::generic get: expected string, but holds ${json_type_name(method_val)}", true)
+            return
+        },
+    }
+
+    let params = try { request.get("params")? } catch { std.NotFound {} => std.json.Value.Null }
+
+    match process_request(mut cache, method, params) {
+        .Ok(result) => {
+            match id {
+                .Some(id_val) => {
+                    let response = std.json.object()
+                    response.push("jsonrpc", vstr(jsonrpc))
+                    response.push("id", id_val)
+                    response.push("result", result)
+                    write_response(response.finish().encode())
+                },
+                .None => {},
+            }
+        },
+        .Err(err) => report_internal_error(jsonrpc, id, err.message, false),
+    }
+    cache.flush()
+}
+
+priv fn run() -> u8 needs { drac.Rt } {
+    let cache = drac.cache.Cache.open(false)
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let nl = std.bytes.find_byte(inbox.view_of(), 0, inbox.len(), '\n')
+        if nl < inbox.len() {
+            let raw = inbox.view_of()
+            handle_line(raw[0..nl], mut cache)
+            inbox.consume(nl + 1)
+            continue
+        }
+        let n = std.sys.Stdio.read_in(mut inbox) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 {
+            if inbox.len() > 0 {
+                handle_line(inbox.view_of(), mut cache)
+                inbox.clear()
+            }
+            break
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, drac.log.Terminal(.Info) } {
+        run()
+    }
+}

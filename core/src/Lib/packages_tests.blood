@@ -1,0 +1,210 @@
+namespace drac.packages
+
+test "xbps pkgdb counts installed packages" {
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>_XBPS_ALTERNATIVES_</key>
+	<dict>
+		<key>awk</key>
+		<array>
+			<string>gawk</string>
+		</array>
+	</dict>
+	<key>bash</key>
+	<dict>
+		<key>architecture</key>
+		<string>x86_64</string>
+		<key>automatic-install</key>
+		<true/>
+		<key>run_depends</key>
+		<array>
+			<string>installed</string>
+		</array>
+		<key>state</key>
+		<string>installed</string>
+	</dict>
+	<!-- <key>state</key><string>installed</string> -->
+	<key>gawk</key>
+	<dict>
+		<key>alternatives</key>
+		<dict>
+			<key>state</key>
+			<string>installed</string>
+		</dict>
+		<key>state</key>
+		<string>half-unpacked</string>
+	</dict>
+	<key>state</key>
+	<dict>
+		<key>empty</key>
+		<dict/>
+		<key>state</key>
+		<string>installed</string>
+	</dict>
+	<key>zlib</key>
+	<dict>
+		<key>state</key>
+		<integer>1</integer>
+		<key>pkgver</key>
+		<string>installed</string>
+	</dict>
+</dict>
+</plist>
+"#
+    let count = count_installed_in_plist(plist)?
+    // bash and the package named "state"; not gawk (half-unpacked, nested state
+    // ignored), not zlib (state isn't a string), not the commented-out entry.
+    assert count == 2
+}
+
+test "xbps pkgdb with no packages" {
+    let count = count_installed_in_plist("<plist version=\"1.0\"><dict></dict></plist>")?
+    assert count == 0
+}
+
+test "xbps pkgdb without a dict is rejected" {
+    match (try count_installed_in_plist("<plist version=\"1.0\"></plist>")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.code == .CorruptedData
+    }
+}
+
+test "truncated xbps pkgdb is rejected" {
+    assert (try count_installed_in_plist("<plist><dict><key>bash</key><dict><key>state</key><string>installed</string>")) is .Err
+    assert (try count_installed_in_plist("<plist><dict><key>bash</key><dict")) is .Err
+    assert (try count_installed_in_plist("<plist><dict></dict></dict></plist>")) is .Err
+    assert (try count_installed_in_plist("<plist><!-- never closed <dict></dict>")) is .Err
+}
+
+test "directory count reports a missing path as NotFound" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracpkg")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = drac.cache.Cache.at(tmp.path())
+        match (try count_directory(mut cache, "missing", "/no/such/draconis-packages-dir", .None, false)) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert e.code == .NotFound
+                assert e.message == "missing path is not a directory: /no/such/draconis-packages-dir"
+            }
+        }
+    }
+}
+
+test "directory count filters by extension and subtracts one" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracpkg")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.write(std.path.join(root, "a.list"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(std.path.join(root, "b.txt"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(std.path.join(root, ".list"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(std.path.join(root, ".hidden.list"), std.bytes.of_str("x"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub.list"))?
+        let cache_tmp = std.test.TempDir.with_prefix("dracpkgcache")?
+        defer std.test.TempDir.close_quiet(move cache_tmp)
+        let cache = drac.cache.Cache.at(cache_tmp.path())
+        assert count_directory(mut cache, "filter", root, .Some(".list"), false)? == 2
+        assert count_directory(mut cache, "all", root, .None, false)? == 5
+        assert count_directory(mut cache, "all-sub", root, .None, true)? == 4
+        let empty = std.test.TempDir.with_prefix("dracpkgempty")?
+        defer std.test.TempDir.close_quiet(move empty)
+        assert count_directory(mut cache, "empty-sub", empty.path(), .None, true)? == 0
+    }
+}
+
+test "a count follows its directory" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracpkg")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache_tmp = std.test.TempDir.with_prefix("dracpkgcache")?
+        defer std.test.TempDir.close_quiet(move cache_tmp)
+        let cache = drac.cache.Cache.at(cache_tmp.path())
+        assert count_directory(mut cache, "follow", tmp.path(), .None, false)? == 0
+        std.sys.Fs.write(std.path.join(tmp.path(), "a"), std.bytes.of_str("x"))?
+        assert count_directory(mut cache, "follow", tmp.path(), .None, false)? == 1
+    }
+}
+
+test "a damaged facts file counts as none" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracfacts")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let writer = drac.cache.Cache.at(tmp.path())
+        writer.put_stamped<u64>("n", "one", 149)
+        writer.flush()
+        let path = std.path.join(tmp.path(), "persistent/facts")
+        let good = std.sys.Fs.read_text(path)?
+        let texts: Vec<str> = ["", "\n", "1\n", "facts1 ", "facts1 \n", "facts1 5\n", "facts1 99999999999999999999 1\n", "facts1 0 14695981039346656037\n", good.replace("149", "148")]
+        for cut in 0..good.len() { texts.push(good[0..cut].clone()) }
+        for text in texts {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            let reader = drac.cache.Cache.at(tmp.path())
+            assert reader.get_stamped<u64>("n", "one") is .None
+        }
+        // A shorter body leaves the end of the longer one behind.
+        std.sys.Fs.write(path, std.bytes.of_str("${good}leftover\tof\tmore\n"))?
+        let reader = drac.cache.Cache.at(tmp.path())
+        assert reader.get_stamped<u64>("n", "one") == .Some(149)
+    }
+}
+
+test "a stamped value lasts as long as its stamp" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracstamp")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let writer = drac.cache.Cache.at(tmp.path())
+        writer.put_stamped<u64>("n", "zero", 6)
+        writer.put_stamped<u64>("n", "one", 7)
+        writer.put_stamped<u64>("m", "one", 8)
+        writer.flush()
+        let reader = drac.cache.Cache.at(tmp.path())
+        assert reader.get_stamped<u64>("n", "one") == .Some(7)
+        assert reader.get_stamped<u64>("m", "one") == .Some(8)
+        assert reader.get_stamped<u64>("n", "two") is .None
+    }
+}
+
+test "cargo inventory absence and malformed shapes are reported" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("draccargo")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        match (try count_cargo_in(dir)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == .NotFound && e.message == "Cargo install inventory .crates2.json is absent"
+        }
+        std.sys.Fs.write(std.path.join(dir, ".crates2.json"), std.bytes.of_str("[]"))?
+        match (try count_cargo_in(dir)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == .ParseError && e.message == "Cargo inventory is not an object"
+        }
+        std.sys.Fs.write(std.path.join(dir, ".crates2.json"), std.bytes.of_str("{\"installs\":[]}"))?
+        match (try count_cargo_in(dir)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == .ParseError && e.message == "Cargo inventory is missing its installs map"
+        }
+        std.sys.Fs.write(std.path.join(dir, ".crates2.json"), std.bytes.of_str("{\"installs\":{\"a 1.0.0\":{},\"b 2.0.0\":{}}}"))?
+        assert count_cargo_in(dir)? == 2
+    }
+}
+
+test "total fails only when every enabled manager fails" {
+    provide { std.sys.Host, std.os.Libc, drac.libc.Sys, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("dracpkgtotal")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cache = drac.cache.Cache.at(tmp.path())
+        let empty: Vec<Manager> = []
+        match (try total(mut cache, empty)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == .UnavailableFeature
+        }
+        let failing: Vec<Manager> = [.Moss, .Xbps]
+        match (try total(mut cache, failing)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == .UnavailableFeature
+        }
+    }
+}

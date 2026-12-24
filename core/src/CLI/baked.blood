@@ -1,0 +1,13 @@
+/// The configuration compiled into this build. `--bake-config` writes this file; see README.md.
+namespace draconis.baked
+
+/// Whether `config` replaces `config.toml`.
+pub const ENABLED: bool = false
+
+pub fn config() -> draconis.config.Config {
+    draconis.config.Config.default_for("")
+}
+
+/// Gives plugins the settings they compile in.
+pub fn configure(mut plugins: drac.host.StaticPlugins) {
+}

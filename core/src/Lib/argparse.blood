@@ -1,0 +1,505 @@
+/// A generic argument parser, like the C++ `ArgumentParser`.
+///
+/// Arguments are built with fluent methods, added to a parser and read back by name after parsing.
+/// `bindTo`/`applyBindings` have no counterpart: Blood closures are second-class and cannot be
+/// stored until a later apply, so callers read values with `get_bool`, `get_i32`, `get_f64` and
+/// `get_str`. Enum arguments use `default_text` and `choices` with strings; Blood has no
+/// reflection to turn an enum into its names.
+namespace drac.argparse
+
+/// What parsing decided.
+@derive(Copy, Eq, Show)
+pub enum ParseAction { Continue, ShowHelp, ShowVersion }
+
+/// A parsed or default value.
+@derive(Show)
+pub enum ArgValue {
+    Bool(bool)
+    Int(i32)
+    Float(f64)
+    Text(str)
+}
+
+/// One option: its names, help text, whether it is a flag, and its default or allowed choices.
+@derive(Show)
+pub struct Argument {
+    priv names: Vec<str>
+    priv help_text: str
+    priv is_flag: bool
+    priv value: Option<ArgValue>
+    priv default_value: Option<ArgValue>
+    priv choices: Vec<str>
+    priv has_choices: bool
+    priv is_used: bool
+}
+
+/// An argument called `names` (such as `["-v", "--verbose"]`); the first is its primary name.
+pub fn Argument.new(move names: Vec<str>) -> Argument {
+    Argument {
+        names,
+        help_text: "",
+        is_flag: false,
+        value: .None,
+        default_value: .None,
+        choices: Vec.new(),
+        has_choices: false,
+        is_used: false,
+    }
+}
+
+/// Sets the help text.
+pub fn Argument.help(move a: Argument, move text: str) -> Argument {
+    a.help_text = text
+    a
+}
+
+/// Makes this a flag, defaulting to `false`.
+pub fn Argument.flag(move a: Argument) -> Argument {
+    a.is_flag = true
+    a.default_value = .Some(.Bool(false))
+    a
+}
+
+/// Sets a text default.
+pub fn Argument.default_text(move a: Argument, move value: str) -> Argument {
+    a.default_value = .Some(.Text(value))
+    a
+}
+
+/// Sets an integer default; values are parsed as whole `i32`s.
+pub fn Argument.default_i32(move a: Argument, value: i32) -> Argument {
+    a.default_value = .Some(.Int(value))
+    a
+}
+
+/// Sets a number default; values are parsed as `f64`s.
+pub fn Argument.default_f64(move a: Argument, value: f64) -> Argument {
+    a.default_value = .Some(.Float(value))
+    a
+}
+
+/// Allows only `choices`, matched without regard to ASCII case.
+pub fn Argument.choices(move a: Argument, move choices: Vec<str>) -> Argument {
+    a.choices = choices
+    a.has_choices = true
+    a
+}
+
+/// The first name, used in error messages and the usage line.
+pub fn Argument.primary_name(a: Argument) -> str { a.names[0].clone() }
+
+/// Every name for this argument.
+pub fn Argument.names(a: Argument) -> Vec<str> { a.names.clone() }
+
+/// The help text.
+pub fn Argument.help_text(a: Argument) -> str { a.help_text.clone() }
+
+/// Whether this is a flag.
+pub fn Argument.is_flag(a: Argument) -> bool { a.is_flag }
+
+/// Whether this argument was on the command line.
+pub fn Argument.is_used(a: Argument) -> bool { a.is_used }
+
+/// Whether allowed choices were set.
+pub fn Argument.has_choices(a: Argument) -> bool { a.has_choices }
+
+/// The allowed choices.
+pub fn Argument.allowed_choices(a: Argument) -> Vec<str> { a.choices.clone() }
+
+/// Whether a default was set.
+pub fn Argument.has_default(a: Argument) -> bool {
+    if a.default_value is .Some(_) { return true }
+    false
+}
+
+/// The default as a lowercase string for the help text, or empty when there is none.
+pub fn Argument.default_as_string(a: Argument) -> str {
+    if a.default_value is .Some(value) {
+        match value {
+            .Bool(b) => return if b { "true" } else { "false" },
+            .Int(n) => {
+                let out = std.text.with_capacity(12)
+                std.text.push_i64(mut out, n.to_i64())
+                return out
+            }
+            .Float(x) => {
+                let out = std.text.with_capacity(24)
+                std.text.push_f64_shortest_compact(mut out, x)
+                return std.text.ascii_lower_str(out)
+            }
+            .Text(t) => return std.text.ascii_lower_str(t),
+        }
+    }
+    ""
+}
+
+/// The flag's value: the parsed value, else its default, else `false`.
+pub fn Argument.get_bool(a: Argument) -> bool {
+    if a.is_used {
+        if a.value is .Some(v) {
+            if v is .Bool(b) { return b }
+            assert false
+        }
+    }
+    if a.default_value is .Some(v) {
+        if v is .Bool(b) { return b }
+        assert false
+    }
+    false
+}
+
+/// The integer value: the parsed value, else its default, else `0`.
+pub fn Argument.get_i32(a: Argument) -> i32 {
+    if a.is_used {
+        if a.value is .Some(v) {
+            if v is .Int(n) { return n }
+            assert false
+        }
+    }
+    if a.default_value is .Some(v) {
+        if v is .Int(n) { return n }
+        assert false
+    }
+    0
+}
+
+/// The number value: the parsed value, else its default, else `0.0`.
+pub fn Argument.get_f64(a: Argument) -> f64 {
+    if a.is_used {
+        if a.value is .Some(v) {
+            if v is .Float(x) { return x }
+            assert false
+        }
+    }
+    if a.default_value is .Some(v) {
+        if v is .Float(x) { return x }
+        assert false
+    }
+    0.0
+}
+
+/// The text value: the parsed value, else its default, else `""`.
+pub fn Argument.get_str(a: Argument) -> str {
+    if a.is_used {
+        if a.value is .Some(v) {
+            if v is .Text(t) { return t.clone() }
+            assert false
+        }
+    }
+    if a.default_value is .Some(v) {
+        if v is .Text(t) { return t.clone() }
+        assert false
+    }
+    ""
+}
+
+/// Options, parsed by name.
+@derive(Show)
+pub struct ArgumentParser {
+    priv program_name: str
+    priv version: str
+    priv arguments: Vec<Argument>
+    priv aliases: Vec<(u64, u64)>
+}
+
+/// A parser for `program_name` whose `--version` reports `version`, with `-h/--help` and
+/// `-v/--version` already added.
+pub fn ArgumentParser.new(program_name: str, version: str) -> ArgumentParser {
+    let parser = ArgumentParser {
+        program_name: program_name.clone(),
+        version: version.clone(),
+        arguments: Vec.with_capacity(16),
+        aliases: Vec.with_capacity(32),
+    }
+    parser.add(Argument.new(["-h", "--help"]).help("Show this help message and exit").flag())
+    parser.add(Argument.new(["-v", "--version"]).help("Show version information and exit").flag())
+    parser
+}
+
+/// Adds `a`; a later argument with the same name takes precedence.
+pub fn ArgumentParser.add(mut p: ArgumentParser, move a: Argument) {
+    let arg_index = p.arguments.len()
+    let name_count = a.names.len()
+    p.arguments.push(a)
+    for name_index in 0..name_count {
+        p.aliases.push((arg_index, name_index))
+    }
+}
+
+/// Reserves room for `count` arguments' names.
+pub fn ArgumentParser.reserve_arguments(mut p: ArgumentParser, count: u64) {
+    p.arguments.reserve(count)
+    p.aliases.reserve(count * 2)
+}
+
+/// The version string given to `new`.
+pub fn ArgumentParser.version_text(p: ArgumentParser) -> str { p.version.clone() }
+
+/// The help text: usage, then every argument with its help, choices and default.
+pub fn ArgumentParser.help_text(p: ArgumentParser) -> str {
+    let out = std.text.with_capacity(2048)
+    out.push("Usage: ")
+    out.push(p.program_name)
+    for i in 0..p.arguments.len() {
+        let primary = p.arguments[i].names[0]
+        if std.text.starts_with(primary, "-") {
+            out.push(" [")
+            out.push(primary)
+            if !p.arguments[i].is_flag {
+                out.push(" VALUE")
+            }
+            out.push("]")
+        }
+    }
+    out.push("\n\nArguments:\n")
+    for i in 0..p.arguments.len() {
+        let a = p.arguments[i]
+        out.push("  ")
+        for j in 0..a.names.len() {
+            if j > 0 {
+                out.push(", ")
+            }
+            out.push(a.names[j])
+        }
+        if !a.is_flag {
+            out.push(" VALUE")
+        }
+        out.push("\n")
+        if a.help_text.len() > 0 {
+            out.push("    ")
+            out.push(a.help_text)
+            out.push("\n")
+        }
+        if a.has_choices {
+            out.push("    Available values: ")
+            for j in 0..a.choices.len() {
+                if j > 0 {
+                    out.push(", ")
+                }
+                out.push(std.text.ascii_lower_str(a.choices[j]))
+            }
+            out.push("\n")
+            if a.default_value is .Some(_) {
+                out.push("    Default: ")
+                out.push(a.default_as_string())
+                out.push("\n")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Parses the arguments after the program name. Stops at `-h`/`--help` or `-v`/`--version`;
+/// the caller prints `help_text()` or `version_text()` for those actions.
+pub fn ArgumentParser.parse(mut p: ArgumentParser, args: Vec<str>) -> ParseAction fails { drac.Error } {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .ShowHelp
+        }
+        if arg == "-v" || arg == "--version" {
+            return .ShowVersion
+        }
+        let found = find_index(p, arg)
+        let .Some(index) = found else {
+            fail drac.Error.new(.InvalidArgument, "Unknown argument: $arg")
+        }
+        if p.arguments[index].is_flag {
+            mark_used(mut p.arguments[index])
+        } else {
+            if i + 1 >= args.len() {
+                fail drac.Error.new(.InvalidArgument, "Argument $arg requires a value")
+            }
+            i += 1
+            let value = args[i].clone()
+            set_value(mut p.arguments[index], .Text(value))?
+        }
+        i += 1
+    }
+    .Continue
+}
+
+/// Whether `name` was on the command line.
+pub fn ArgumentParser.is_used(p: ArgumentParser, name: str) -> bool {
+    if find_index(p, name) is .Some(index) {
+        return p.arguments[index].is_used
+    }
+    false
+}
+
+/// The value of the flag `name`, or `false` when it has no argument by that name.
+pub fn ArgumentParser.get_bool(p: ArgumentParser, name: str) -> bool {
+    if find_index(p, name) is .Some(index) {
+        return p.arguments[index].get_bool()
+    }
+    false
+}
+
+/// The value of `name` as an integer, or `0` when it has no argument by that name.
+pub fn ArgumentParser.get_i32(p: ArgumentParser, name: str) -> i32 {
+    if find_index(p, name) is .Some(index) {
+        return p.arguments[index].get_i32()
+    }
+    0
+}
+
+/// The value of `name` as a number, or `0.0` when it has no argument by that name.
+pub fn ArgumentParser.get_f64(p: ArgumentParser, name: str) -> f64 {
+    if find_index(p, name) is .Some(index) {
+        return p.arguments[index].get_f64()
+    }
+    0.0
+}
+
+/// The value of `name` as text, or `""` when it has no argument by that name.
+pub fn ArgumentParser.get_str(p: ArgumentParser, name: str) -> str {
+    if find_index(p, name) is .Some(index) {
+        return p.arguments[index].get_str()
+    }
+    ""
+}
+
+/// The latest argument registered under `name`, if any.
+priv fn find_index(p: ArgumentParser, name: str) -> Option<u64> {
+    let i = p.aliases.len()
+    while i > 0 {
+        i -= 1
+        let (arg_index, name_index) = p.aliases[i]
+        if p.arguments[arg_index].names[name_index] == name {
+            return .Some(arg_index)
+        }
+    }
+    .None
+}
+
+priv fn mark_used(mut a: Argument) {
+    a.is_used = true
+    if a.is_flag {
+        a.value = .Some(.Bool(true))
+    }
+}
+
+priv fn set_value(mut a: Argument, move value: ArgValue) -> () fails { drac.Error } {
+    let converted = convert(a, value)?
+    a.value = .Some(converted)
+    a.is_used = true
+}
+
+priv fn convert(a: Argument, move value: ArgValue) -> ArgValue fails { drac.Error } {
+    match value {
+        .Text(raw) => {
+            if a.has_choices {
+                check_choices(a, raw)?
+            }
+            if a.default_value is .Some(default_value) {
+                match default_value {
+                    .Int(_) => {
+                        let .Some(n) = parse_i32(raw) else {
+                            fail drac.Error.new(.InvalidArgument, "Failed to parse '$raw' as integer for argument '${a.names[0]}'")
+                        }
+                        return .Int(n)
+                    }
+                    .Float(_) => {
+                        let x = std.num.parse_f64(raw) catch {
+                            e => {
+                                let _ = e
+                                fail drac.Error.new(.InvalidArgument, "Failed to parse '$raw' as number for argument '${a.names[0]}'")
+                            },
+                        }
+                        return .Float(x)
+                    }
+                    _ => {},
+                }
+            }
+            .Text(raw)
+        }
+        other => other,
+    }
+}
+
+priv fn check_choices(a: Argument, raw: str) -> () fails { drac.Error } {
+    let lower = std.text.ascii_lower_str(raw)
+    for i in 0..a.choices.len() {
+        if std.text.ascii_lower_str(a.choices[i]) == lower {
+            return
+        }
+    }
+    let out = std.text.with_capacity(32)
+    out.push("Invalid value '")
+    out.push(raw)
+    out.push("' for argument '")
+    out.push(a.names[0])
+    out.push("'. Allowed values: ")
+    for i in 0..a.choices.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(std.text.ascii_lower_str(a.choices[i]))
+    }
+    fail drac.Error.new(.InvalidArgument, out)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+/// A whole decimal `i32`, with an optional sign and leading whitespace. The C++ parser used
+/// `std::stoi`, which stopped at trailing junk; the Blood CLI pins whole-token parsing.
+priv fn parse_i32(s: str) -> Option<i32> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_space(s.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let neg = false
+    let first = s.byte(i)
+    if first == '+' {
+        i += 1
+    } else if first == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let d0 = s.byte(i)
+    if d0 < '0' || d0 > '9' {
+        return .None
+    }
+    let mag: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        if mag > 214748364 {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        mag = mag * 10 + d
+        if neg {
+            if mag > 2147483648 {
+                return .None
+            }
+        } else {
+            if mag > 2147483647 {
+                return .None
+            }
+        }
+        i += 1
+    }
+    if neg {
+        if mag == 2147483648 {
+            return .Some(-2147483648)
+        }
+        let v = mag.to_i64()
+        return .Some((-v).to_i32())
+    }
+    let v = mag.to_i64()
+    .Some(v.to_i32())
+}

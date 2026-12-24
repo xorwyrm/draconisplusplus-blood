@@ -1,0 +1,363 @@
+/// The `json` output format.
+namespace json_format
+
+/// Keeps nothing between calls.
+pub struct Plugin {}
+
+pub fn Plugin.create() -> Plugin { Plugin {} }
+pub fn Plugin.set_config(mut p: Plugin, toml: str) fails { drac.Error } {}
+pub fn Plugin.initialize(mut p: Plugin, ctx: drac.plugin.Context, mut cache: drac.cache.Cache) fails { drac.Error } {}
+pub fn Plugin.shutdown(mut p: Plugin) {}
+pub fn Plugin.is_ready(p: Plugin) -> bool { true }
+pub fn Plugin.file_extension(p: Plugin, name: str) -> str { "json" }
+
+pub fn metadata() -> drac.PluginMeta {
+    drac.PluginMeta {
+        id: "json_format",
+        name: "JSON Format",
+        version: "1.0.0",
+        author: "Draconis++ Team",
+        description: "Provides JSON output formatting (compact and pretty-printed)",
+        kind: .OutputFormat,
+        needs_network: false,
+        needs_filesystem: false,
+        needs_admin: false,
+        needs_caching: false,
+    }
+}
+
+pub fn Plugin.format_names(p: Plugin) -> Vec<str> {
+    let names: Vec<str> = ["json", "json-pretty"]
+    names
+}
+
+/// `data` is `draconis.info.to_map`'s list; `readings` holds each provider's fields.
+pub fn Plugin.format_output(p: Plugin, name: str, data: Vec<drac.Pair>, readings: Vec<drac.Reading>) -> str fails { drac.Error } {
+    let pretty = name == "json-pretty"
+    let out = std.text.with_capacity(512)
+    out.push("{")
+    let first = true
+    first = emit_string_entry(mut out, pretty, first, 0, "date", data, "date")
+    first = emit_string_entry(mut out, pretty, first, 0, "host", data, "host")
+    first = emit_string_entry(mut out, pretty, first, 0, "kernelVersion", data, "kernel")
+    first = emit_string_entry(mut out, pretty, first, 0, "operatingSystem", data, "os")
+    first = emit_string_entry(mut out, pretty, first, 0, "osName", data, "os_name")
+    first = emit_string_entry(mut out, pretty, first, 0, "osVersion", data, "os_version")
+    first = emit_string_entry(mut out, pretty, first, 0, "osId", data, "os_id")
+    first = emit_string_entry(mut out, pretty, first, 0, "memInfo", data, "ram")
+    first = emit_u64_entry(mut out, pretty, first, 0, "memUsedBytes", data, "memory_used_bytes")
+    first = emit_u64_entry(mut out, pretty, first, 0, "memTotalBytes", data, "memory_total_bytes")
+    first = emit_string_entry(mut out, pretty, first, 0, "desktopEnv", data, "de")
+    first = emit_string_entry(mut out, pretty, first, 0, "windowMgr", data, "wm")
+    first = emit_string_entry(mut out, pretty, first, 0, "diskUsage", data, "disk")
+    first = emit_u64_entry(mut out, pretty, first, 0, "diskUsedBytes", data, "disk_used_bytes")
+    first = emit_u64_entry(mut out, pretty, first, 0, "diskTotalBytes", data, "disk_total_bytes")
+    first = emit_string_entry(mut out, pretty, first, 0, "shell", data, "shell")
+    first = emit_string_entry(mut out, pretty, first, 0, "cpuModel", data, "cpu")
+    first = emit_u32_entry(mut out, pretty, first, 0, "cpuCoresPhysical", data, "cpu_cores_physical")
+    first = emit_u32_entry(mut out, pretty, first, 0, "cpuCoresLogical", data, "cpu_cores_logical")
+    first = emit_string_entry(mut out, pretty, first, 0, "gpuModel", data, "gpu")
+    first = emit_string_entry(mut out, pretty, first, 0, "uptime", data, "uptime")
+    first = emit_i64_entry(mut out, pretty, first, 0, "uptimeSeconds", data, "uptime_seconds")
+    first = emit_u64_entry(mut out, pretty, first, 0, "packageCount", data, "packages")
+    first = emit_string_entry(mut out, pretty, first, 0, "weatherTemperature", data, "weather_temperature")
+    first = emit_string_entry(mut out, pretty, first, 0, "weatherDescription", data, "weather_description")
+    first = emit_string_entry(mut out, pretty, first, 0, "weatherTown", data, "weather_town")
+    first = kv_prefix(mut out, pretty, first, 0)
+    push_json_string(mut out, "pluginFields")
+    out.push(":")
+    if pretty { out.push(" ") }
+    emit_plugins_obj(mut out, pretty, readings, 1)
+    if pretty {
+        out.push("\n")
+        push_indent(mut out, 0)
+    }
+    out.push("}")
+    out
+}
+
+priv fn push_indent(mut out: str, level: u64) {
+    let i: u64 = 0
+    while i < level {
+        out.push("   ")
+        i += 1
+    }
+}
+
+priv fn kv_prefix(mut out: str, pretty: bool, first: bool, level: u64) -> bool {
+    if !first { out.push(",") }
+    if pretty {
+        out.push("\n")
+        push_indent(mut out, level + 1)
+    }
+    false
+}
+
+priv fn push_json_escape(mut out: str, b: u8) {
+    if b == 8 {
+        out.push("\\b")
+    } else if b == 9 {
+        out.push("\\t")
+    } else if b == 10 {
+        out.push("\\n")
+    } else if b == 12 {
+        out.push("\\f")
+    } else if b == 13 {
+        out.push("\\r")
+    } else if b == 34 {
+        out.push("\\\"")
+    } else if b == 92 {
+        out.push("\\\\")
+    } else {
+        let hex = "0123456789ABCDEF"
+        out.push("\\u00")
+        out.push_byte(hex.byte((b >> 4).to_u64()) & 127)
+        out.push_byte(hex.byte((b & 15).to_u64()) & 127)
+    }
+}
+
+priv fn push_json_string(mut out: str, s: str) {
+    out.push("\"")
+    let n = s.len()
+    let c: u64 = 0
+    let emitted: u64 = 0
+    while n - c >= 8 {
+        let found: u64 = 8
+        let j: u64 = 0
+        while j < 8 {
+            let b = s.byte(c + j)
+            if b == 34 || b == 92 || b < 32 {
+                found = j
+                break
+            }
+            j += 1
+        }
+        if found == 8 {
+            c += 8
+        } else {
+            let idx = c + found
+            if idx > emitted { out.push(s[emitted..idx]) }
+            push_json_escape(mut out, s.byte(idx))
+            emitted = idx + 1
+            c = idx + 1
+        }
+    }
+    while c < n {
+        let b = s.byte(c)
+        if b == 34 || b == 92 || b < 32 {
+            if c > emitted { out.push(s[emitted..c]) }
+            push_json_escape(mut out, b)
+            emitted = c + 1
+        }
+        c += 1
+    }
+    if emitted < n { out.push(s[emitted..n]) }
+    out.push("\"")
+}
+
+priv fn emit_string_entry(
+    mut out: str,
+    pretty: bool,
+    first: bool,
+    level: u64,
+    json_key: str,
+    data: [drac.Pair],
+    data_key: str
+) -> bool {
+    if drac.plugin.formats.find_data(data, data_key) is .Some(i) {
+        let nf = kv_prefix(mut out, pretty, first, level)
+        push_json_string(mut out, json_key)
+        out.push(":")
+        if pretty { out.push(" ") }
+        push_json_string(mut out, data[i].value)
+        return nf
+    }
+    first
+}
+
+priv fn emit_u64_entry(
+    mut out: str,
+    pretty: bool,
+    first: bool,
+    level: u64,
+    json_key: str,
+    data: [drac.Pair],
+    data_key: str
+) -> bool {
+    if drac.plugin.formats.find_data(data, data_key) is .Some(i) {
+        if drac.plugin.formats.parse_u64_like(data[i].value) is .Some(v) {
+            let nf = kv_prefix(mut out, pretty, first, level)
+            push_json_string(mut out, json_key)
+            out.push(":")
+            if pretty { out.push(" ") }
+            std.text.push_u64(mut out, v)
+            return nf
+        }
+    }
+    first
+}
+
+priv fn emit_u32_entry(
+    mut out: str,
+    pretty: bool,
+    first: bool,
+    level: u64,
+    json_key: str,
+    data: [drac.Pair],
+    data_key: str
+) -> bool {
+    if drac.plugin.formats.find_data(data, data_key) is .Some(i) {
+        if drac.plugin.formats.parse_u32_like(data[i].value) is .Some(v) {
+            let nf = kv_prefix(mut out, pretty, first, level)
+            push_json_string(mut out, json_key)
+            out.push(":")
+            if pretty { out.push(" ") }
+            std.text.push_u64(mut out, v.to_u64())
+            return nf
+        }
+    }
+    first
+}
+
+priv fn emit_i64_entry(
+    mut out: str,
+    pretty: bool,
+    first: bool,
+    level: u64,
+    json_key: str,
+    data: [drac.Pair],
+    data_key: str
+) -> bool {
+    if drac.plugin.formats.find_data(data, data_key) is .Some(i) {
+        if drac.plugin.formats.parse_i64_like(data[i].value) is .Some(v) {
+            let nf = kv_prefix(mut out, pretty, first, level)
+            push_json_string(mut out, json_key)
+            out.push(":")
+            if pretty { out.push(" ") }
+            std.text.push_i64(mut out, v)
+            return nf
+        }
+    }
+    first
+}
+
+priv fn emit_plugins_obj(mut out: str, pretty: bool, readings: [drac.Reading], level: u64) {
+    let any = for r in readings { if r.fields.is_some() { break true } } else { false }
+    if !any {
+        out.push("{}")
+        return
+    }
+    out.push("{")
+    let first = true
+    if drac.plugin.formats.readings_sorted(readings) {
+        for r in readings {
+            if r.fields is .Some(fields) {
+                first = emit_plugin_entry(mut out, pretty, first, level, r.id, fields)
+            }
+        }
+    } else {
+        let order = drac.plugin.formats.sorted_reading_order(readings)
+        for oi in order {
+            if readings[oi].fields is .Some(fields) {
+                first = emit_plugin_entry(mut out, pretty, first, level, readings[oi].id, fields)
+            }
+        }
+    }
+    if pretty {
+        out.push("\n")
+        push_indent(mut out, level)
+    }
+    out.push("}")
+}
+
+priv fn emit_plugin_entry(
+    mut out: str,
+    pretty: bool,
+    first: bool,
+    level: u64,
+    id: str,
+    fields: [drac.FieldEntry]
+) -> bool {
+    let nf = kv_prefix(mut out, pretty, first, level)
+    push_json_string(mut out, id)
+    out.push(":")
+    if pretty { out.push(" ") }
+    emit_fields_obj(mut out, pretty, fields, level + 1)
+    nf
+}
+
+priv fn emit_fields_obj(mut out: str, pretty: bool, entries: [drac.FieldEntry], level: u64) {
+    if entries.len() == 0 {
+        out.push("{}")
+        return
+    }
+    out.push("{")
+    let first = true
+    if drac.plugin.formats.field_keys_sorted(entries) {
+        for entry in entries {
+            first = emit_field_entry(mut out, pretty, first, level, entry)
+        }
+    } else {
+        let order = drac.plugin.formats.sorted_field_order(entries)
+        for oi in order {
+            first = emit_field_entry(mut out, pretty, first, level, entries[oi])
+        }
+    }
+    if pretty {
+        out.push("\n")
+        push_indent(mut out, level)
+    }
+    out.push("}")
+}
+
+priv fn emit_field_entry(
+    mut out: str,
+    pretty: bool,
+    first: bool,
+    level: u64,
+    entry: drac.FieldEntry
+) -> bool {
+    let nf = kv_prefix(mut out, pretty, first, level)
+    push_json_string(mut out, entry.key)
+    out.push(":")
+    if pretty { out.push(" ") }
+    emit_field_value(mut out, pretty, entry.value, level + 1)
+    nf
+}
+
+priv fn emit_field_value(mut out: str, pretty: bool, value: drac.Field, level: u64) {
+    match value {
+        .Bool(b) => {
+            if b { out.push("true") } else { out.push("false") }
+        }
+        .Int(i) => std.text.push_i64(mut out, i)
+        .UInt(u) => std.text.push_u64(mut out, u)
+        .Float(f) => drac.plugin.formats.push_float(mut out, f, .Json)
+        .Text(t) => push_json_string(mut out, t)
+        .List(items) => emit_list(mut out, pretty, items, level)
+        .Object(entries) => emit_fields_obj(mut out, pretty, entries, level)
+    }
+}
+
+priv fn emit_list(mut out: str, pretty: bool, items: [drac.Field], level: u64) {
+    if items.len() == 0 {
+        out.push("[]")
+        return
+    }
+    out.push("[")
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        if pretty {
+            out.push("\n")
+            push_indent(mut out, level + 1)
+        }
+        first = false
+        emit_field_value(mut out, pretty, item, level + 1)
+    }
+    if pretty {
+        out.push("\n")
+        push_indent(mut out, level)
+    }
+    out.push("]")
+}

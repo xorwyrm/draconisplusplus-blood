@@ -1,0 +1,596 @@
+/// Numeric text and C++-compatible parsing shared by the output formats.
+namespace drac.plugin.formats
+
+@derive(Copy, Eq)
+pub enum FloatStyle { Json, Yaml, Markdown }
+
+/// Appends `x` the way the C++ format plugin writes it.
+pub fn push_float(mut out: str, x: f64, style: FloatStyle) {
+    if std.f64.is_nan(x) {
+        match style {
+            .Json => { out.push("null") }
+            .Yaml => { out.push(".nan") }
+            .Markdown => {
+                if std.f64.copysign(1.0, x) < 0.0 { out.push("-nan") } else { out.push("nan") }
+            }
+        }
+        return
+    }
+    if std.f64.is_infinite(x) {
+        match style {
+            .Json => { out.push("null") }
+            .Yaml => {
+                if x < 0.0 { out.push("-.inf") } else { out.push(".inf") }
+            }
+            .Markdown => {
+                if x < 0.0 { out.push("-inf") } else { out.push("inf") }
+            }
+        }
+        return
+    }
+    let tmp = std.text.with_capacity(32)
+    std.text.push_f64_shortest_compact(mut tmp, x)
+    push_finite(mut out, tmp, x, style)
+}
+
+priv fn push_finite(mut out: str, s: str, x: f64, style: FloatStyle) {
+    let n = s.len()
+    let pos: u64 = 0
+    let neg = false
+    if n > 0 && s.byte(0) == '-' {
+        neg = true
+        pos = 1
+    }
+    let epos = n
+    let i = pos
+    while i < n {
+        if s.byte(i) == 'e' {
+            epos = i
+            break
+        }
+        i += 1
+    }
+    let exp: i64 = 0
+    if epos < n {
+        let j = epos + 1
+        let eneg = false
+        if j < n && s.byte(j) == '-' {
+            eneg = true
+            j += 1
+        } else if j < n && s.byte(j) == '+' {
+            j += 1
+        }
+        let ev: i64 = 0
+        while j < n {
+            ev = ev * 10 + (s.byte(j) - '0').to_i64()
+            j += 1
+        }
+        if eneg { exp = -ev } else { exp = ev }
+    }
+    let dot = epos
+    let k = pos
+    while k < epos {
+        if s.byte(k) == '.' {
+            dot = k
+            break
+        }
+        k += 1
+    }
+    let before_len = dot - pos
+    let digs = std.text.with_capacity(24)
+    let m = pos
+    while m < epos {
+        let b = s.byte(m)
+        if b != '.' && b < 128 { digs.push_byte(b) }
+        m += 1
+    }
+    let first: u64 = 0
+    while first < digs.len() && digs.byte(first) == '0' { first += 1 }
+    if first >= digs.len() {
+        if neg { out.push("-0") } else { out.push("0") }
+        return
+    }
+    let last = digs.len() - 1
+    while last > first && digs.byte(last) == '0' { last -= 1 }
+    let digits = digs[first..last + 1]
+    let e10: i64 = before_len.to_i64() - 1 - first.to_i64() + exp
+    match style {
+        .Json => {
+            if e10 >= -4 && e10 <= 15 {
+                push_fixed(mut out, neg, digits, e10, x, false)
+            } else {
+                push_sci(mut out, neg, digits, e10, 'E', false, false)
+            }
+        }
+        .Yaml => {
+            if e10 >= -4 && e10 <= 5 {
+                push_fixed(mut out, neg, digits, e10, x, false)
+            } else {
+                push_sci(mut out, neg, digits, e10, 'e', true, true)
+            }
+        }
+        .Markdown => {
+            let dn = digits.len()
+            let fixed_len = fixed_length(dn, e10) + sign_len(neg)
+            let sci_len = sci_length(dn, e10) + sign_len(neg)
+            if fixed_len <= sci_len {
+                push_fixed(mut out, neg, digits, e10, x, true)
+            } else {
+                push_sci(mut out, neg, digits, e10, 'e', true, true)
+            }
+        }
+    }
+}
+
+priv fn sign_len(neg: bool) -> u64 {
+    if neg { 1 } else { 0 }
+}
+
+priv fn fixed_length(dn: u64, e10: i64) -> u64 {
+    if e10 >= 0 {
+        let point = (e10 + 1).to_u64()
+        if point >= dn { point } else { dn + 1 }
+    } else {
+        dn + (-e10 - 1).to_u64() + 2
+    }
+}
+
+priv fn sci_length(dn: u64, e10: i64) -> u64 {
+    let mant: u64 = if dn > 1 { dn + 1 } else { 1 }
+    let ad: u64 = if e10 < 0 { (-e10).to_u64() } else { e10.to_u64() }
+    let ed: u64 = if ad < 10 { 1 } else if ad < 100 { 2 } else if ad < 1000 { 3 } else { 4 }
+    let ed2: u64 = if ed < 2 { 2 } else { ed }
+    mant + 2 + ed2
+}
+
+priv fn push_fixed(mut out: str, neg: bool, digits: str, e10: i64, x: f64, exact_integer: bool) {
+    let dn = digits.len()
+    if e10 >= 0 {
+        let point = (e10 + 1).to_u64()
+        if point > dn && exact_integer {
+            std.text.push_f64(mut out, x, 0)
+            return
+        }
+        if neg { out.push("-") }
+        if point >= dn {
+            out.push(digits)
+            let z = point - dn
+            let i: u64 = 0
+            while i < z {
+                out.push_byte('0')
+                i += 1
+            }
+        } else {
+            out.push(digits[0..point])
+            out.push(".")
+            out.push(digits[point..dn])
+        }
+    } else {
+        if neg { out.push("-") }
+        out.push("0.")
+        let z = (-e10 - 1).to_u64()
+        let i: u64 = 0
+        while i < z {
+            out.push_byte('0')
+            i += 1
+        }
+        out.push(digits)
+    }
+}
+
+priv fn push_sci(mut out: str, neg: bool, digits: str, e10: i64, sep: u8, plus: bool, min2: bool) {
+    let dn = digits.len()
+    if neg { out.push("-") }
+    let d0 = digits.byte(0)
+    if d0 < 128 { out.push_byte(d0) }
+    if dn > 1 {
+        out.push(".")
+        out.push(digits[1..dn])
+    }
+    if sep < 128 { out.push_byte(sep) }
+    let ad: u64 = 0
+    if e10 < 0 {
+        out.push("-")
+        ad = (-e10).to_u64()
+    } else {
+        if plus { out.push("+") }
+        ad = e10.to_u64()
+    }
+    if min2 && ad < 10 { out.push("0") }
+    std.text.push_u64(mut out, ad)
+}
+
+priv fn is_cxx_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+/// `std::stoull`: leading whitespace, optional sign (negative wraps), digits; trailing junk ignored.
+pub fn parse_u64_like(s: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_cxx_space(s.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let neg = false
+    let c0 = s.byte(i)
+    if c0 == '+' {
+        i += 1
+    } else if c0 == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n { return .None }
+    let d0 = s.byte(i)
+    if d0 < '0' || d0 > '9' { return .None }
+    let mag: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { break }
+        let d = (c - '0').to_u64()
+        if mag > (std.u64.MAX - d) / 10 { return .None }
+        mag = mag * 10 + d
+        i += 1
+    }
+    if neg {
+        if mag == 0 { return .Some(0) }
+        return .Some((std.u64.MAX - mag) + 1)
+    }
+    .Some(mag)
+}
+
+/// `static_cast<u32>(std::stoul(s))` on 64-bit Linux.
+pub fn parse_u32_like(s: str) -> Option<u32> {
+    match parse_u64_like(s) {
+        .Some(v) => .Some(v.to_u32()),
+        .None => .None,
+    }
+}
+
+/// `std::stoll`: leading whitespace, optional sign, decimal digits; trailing junk ignored.
+pub fn parse_i64_like(s: str) -> Option<i64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_cxx_space(s.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let neg = false
+    let c0 = s.byte(i)
+    if c0 == '+' {
+        i += 1
+    } else if c0 == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n { return .None }
+    let d0 = s.byte(i)
+    if d0 < '0' || d0 > '9' { return .None }
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let mag: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { break }
+        let d = (c - '0').to_u64()
+        if mag > (limit - d) / 10 { return .None }
+        mag = mag * 10 + d
+        i += 1
+    }
+    if neg {
+        if mag == 9223372036854775808 { return .Some(std.i64.MIN) }
+        let v = mag.to_i64()
+        return .Some(-v)
+    }
+    .Some(mag.to_i64())
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn parse_hex_f64(s: str, neg: bool) -> Option<f64> {
+    let n = s.len()
+    let pos: u64 = 0
+    let sig_seen = false
+    let m: u64 = 0
+    let kept: u64 = 0
+    let total: u64 = 0
+    let sticky = false
+    let frac_count: u64 = 0
+    while pos < n {
+        let v = hex_val(s.byte(pos))
+        if v < 0 { break }
+        if !sig_seen {
+            if v != 0 {
+                sig_seen = true
+                m = v.to_u64()
+                kept = 1
+                total = 1
+            }
+        } else {
+            total += 1
+            if kept < 16 {
+                m = m * 16 + v.to_u64()
+                kept += 1
+            } else if v != 0 {
+                sticky = true
+            }
+        }
+        pos += 1
+    }
+    if pos < n && s.byte(pos) == '.' {
+        pos += 1
+        while pos < n {
+            let v = hex_val(s.byte(pos))
+            if v < 0 { break }
+            frac_count += 1
+            if !sig_seen {
+                if v != 0 {
+                    sig_seen = true
+                    m = v.to_u64()
+                    kept = 1
+                    total = 1
+                }
+            } else {
+                total += 1
+                if kept < 16 {
+                    m = m * 16 + v.to_u64()
+                    kept += 1
+                } else if v != 0 {
+                    sticky = true
+                }
+            }
+            pos += 1
+        }
+    }
+    if !sig_seen {
+        if neg { return .Some(-0.0) }
+        return .Some(0.0)
+    }
+    let exp: i64 = 0
+    if pos < n && (s.byte(pos) == 'p' || s.byte(pos) == 'P') {
+        pos += 1
+        let eneg = false
+        if pos < n && (s.byte(pos) == '+' || s.byte(pos) == '-') {
+            eneg = s.byte(pos) == '-'
+            pos += 1
+        }
+        let ev: i64 = 0
+        let edig = false
+        while pos < n {
+            let c = s.byte(pos)
+            if c >= '0' && c <= '9' {
+                edig = true
+                if ev < 1000000000000 {
+                    ev = ev * 10 + (c - '0').to_i64()
+                }
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if edig {
+            if eneg { exp = -ev } else { exp = ev }
+        }
+    }
+    let dropped = total - kept
+    let e = exp - 4 * frac_count.to_i64() + 4 * dropped.to_i64()
+    let bits = 64 - std.u64.leading_zeros(m)
+    let one: u64 = 1
+    let q: u64 = 0
+    let e2: i64 = 0
+    if bits > 53 {
+        let shift = bits - 53
+        let rem = m & ((one << shift) - 1)
+        let half = one << (shift - 1)
+        let q0 = m >> shift
+        let up = rem > half || (rem == half && (sticky || (q0 & 1) == 1))
+        q = q0
+        e2 = e + shift.to_i64()
+        if up {
+            q += 1
+            if q == (one << 53) {
+                q = one << 52
+                e2 += 1
+            }
+        }
+    } else {
+        let lsh = 53 - bits
+        q = m << lsh
+        e2 = e - lsh.to_i64()
+    }
+    let biased = e2 + 1075
+    if biased >= 2047 { return .None }
+    if biased >= 1 {
+        let mant = q - (one << 52)
+        let raw = (biased.to_u64() << 52) | mant
+        let r = std.f64.from_bits(raw)
+        if neg { return .Some(-r) }
+        return .Some(r)
+    }
+    if sticky { return .None }
+    let adj = e + 1074
+    let msub: u64 = 0
+    if adj >= 0 {
+        if adj > 63 { return .None }
+        msub = m << adj.to_u64()
+    } else if adj < -63 {
+        return .None
+    } else {
+        let sh = (-adj).to_u64()
+        if std.u64.trailing_zeros(m) < sh { return .None }
+        msub = m >> sh
+    }
+    if msub == 0 || msub >= (one << 52) { return .None }
+    let r = std.f64.from_bits(msub)
+    if neg { return .Some(-r) }
+    .Some(r)
+}
+
+/// `std::stod`: leading whitespace, prefix parse, hex floats, inf/nan; out-of-range or subnormal fails.
+pub fn parse_f64_like(s: str) -> Option<f64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_cxx_space(s.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let sign_start = i
+    let neg = false
+    let c0 = s.byte(i)
+    if c0 == '+' {
+        i += 1
+    } else if c0 == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n { return .None }
+    let rest = s[i..n]
+    if starts_with_ci(rest, "inf") {
+        if neg { return .Some(std.f64.NEG_INFINITY) }
+        return .Some(std.f64.INFINITY)
+    }
+    if starts_with_ci(rest, "nan") {
+        if neg { return .Some(std.f64.copysign(std.f64.NAN, -1.0)) }
+        return .Some(std.f64.NAN)
+    }
+    if rest.len() >= 2 && rest.byte(0) == '0' && (rest.byte(1) == 'x' || rest.byte(1) == 'X') {
+        return parse_hex_f64(rest[2..], neg)
+    }
+    let pos: u64 = 0
+    let int_digits = false
+    let frac_digits = false
+    let nonzero = false
+    while pos < rest.len() {
+        let c = rest.byte(pos)
+        if c >= '0' && c <= '9' {
+            int_digits = true
+            if c != '0' { nonzero = true }
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos < rest.len() && rest.byte(pos) == '.' {
+        pos += 1
+        while pos < rest.len() {
+            let c = rest.byte(pos)
+            if c >= '0' && c <= '9' {
+                frac_digits = true
+                if c != '0' { nonzero = true }
+                pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    if !int_digits && !frac_digits { return .None }
+    if pos < rest.len() && (rest.byte(pos) == 'e' || rest.byte(pos) == 'E') {
+        let save = pos
+        pos += 1
+        if pos < rest.len() && (rest.byte(pos) == '+' || rest.byte(pos) == '-') { pos += 1 }
+        let edig = false
+        while pos < rest.len() {
+            let c = rest.byte(pos)
+            if c >= '0' && c <= '9' {
+                edig = true
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if !edig { pos = save }
+    }
+    let end = i + pos
+    let slice = s[sign_start..end]
+    let v = try { std.num.parse_f64(slice)? } catch { std.Malformed { .. } => std.f64.NAN }
+    if std.f64.is_infinite(v) || std.f64.is_nan(v) { return .None }
+    if v == 0.0 && nonzero { return .None }
+    if v != 0.0 {
+        let a = if v < 0.0 { -v } else { v }
+        if a < std.f64.MIN_POSITIVE { return .None }
+    }
+    .Some(v)
+}
+
+/// `std::lround`: half away from zero; non-finite or out-of-range gives `LONG_MIN`.
+pub fn lround_like(x: f64) -> i64 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) { return std.i64.MIN }
+    if x >= 9223372036854775808.0 || x < -9223372036854775808.0 { return std.i64.MIN }
+    let r = x.round()
+    if r >= 9223372036854775808.0 || r < -9223372036854775808.0 { return std.i64.MIN }
+    r.to_i64()
+}
+
+/// Index of the non-empty value for `key` in `data`.
+pub fn find_data(data: [drac.Pair], key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i].key == key && data[i].value.len() > 0 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether field entries are ordered strictly by key (no duplicates).
+pub fn field_keys_sorted(entries: [drac.FieldEntry]) -> bool {
+    let i: u64 = 1
+    while i < entries.len() {
+        if std.text.cmp(entries[i - 1].key, entries[i].key) != .Less { return false }
+        i += 1
+    }
+    true
+}
+
+/// Indices of `entries` ordered by key, one per key, the last occurrence winning.
+pub fn sorted_field_order(entries: [drac.FieldEntry]) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() { idx.push(i) }
+    idx.sort_by { a, b =>
+        if entries[a].key == entries[b].key {
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        } else {
+            std.text.cmp(entries[a].key, entries[b].key)
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(idx.len())
+    let i: u64 = 0
+    while i < idx.len() {
+        let j = i + 1
+        while j < idx.len() && entries[idx[j]].key == entries[idx[i]].key { j += 1 }
+        out.push(idx[j - 1])
+        i = j
+    }
+    out
+}
+
+/// Whether collected readings are already ordered by id.
+pub fn readings_sorted(readings: [drac.Reading]) -> bool {
+    let prev: Option<u64> = .None
+    for i in 0..readings.len() {
+        if readings[i].fields.is_some() {
+            if prev is .Some(p) {
+                if std.text.cmp(readings[p].id, readings[i].id) == .Greater { return false }
+            }
+            prev = .Some(i)
+        }
+    }
+    true
+}
+
+/// Indices of collected readings ordered by id.
+pub fn sorted_reading_order(readings: [drac.Reading]) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(readings.len())
+    for i in 0..readings.len() {
+        if readings[i].fields.is_some() { idx.push(i) }
+    }
+    idx.sort_by { a, b => std.text.cmp(readings[a].id, readings[b].id) }
+    idx
+}

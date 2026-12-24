@@ -1,0 +1,953 @@
+namespace weather
+
+// ---- HTTP --------------------------------------------------------------------------------------
+
+priv fn wf_curl_error(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "curl request failed: URL using bad/illegal format or missing URL",
+            .InvalidHeader { .. } => "curl request failed: A libcurl function was given a bad argument",
+            .Insecure => "curl request failed: Unsupported protocol",
+            .Downgrade { .. } => "curl request failed: Unsupported protocol",
+            .BadRedirect { .. } => "curl request failed: Could not connect to server",
+            .TooManyRedirects { .. } => "curl request failed: Number of redirects hit maximum amount",
+            .Connect { .. } => "curl request failed: Could not connect to server",
+            .Dns { .. } => "curl request failed: Could not resolve hostname",
+            .Tls { kind, .. } => match kind {
+                .BadCert | .UnknownCa | .HostnameMismatch | .Expired => "curl request failed: SSL peer certificate or SSH remote key was not OK",
+                _ => "curl request failed: SSL connect error",
+            },
+            .Timeout { .. } => "curl request failed: Timeout was reached",
+            .Cancelled => "curl request failed: Operation was aborted by an application callback",
+            .Transport { .. } => "curl request failed: Failure when receiving data from the peer",
+            .BodyRead { .. } => "curl request failed: Failure when receiving data from the peer",
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "curl request failed: Failed writing received data to disk/application",
+            _ => "curl request failed: Failure when receiving data from the peer",
+        },
+    }
+}
+
+/// The reply's status and body.
+pub fn wf_http_get(url: str, user_agent: Option<str>) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    if drac.split.LEAN { fail drac.split.hand_over() }
+    provide { http.ClientFetch(http.ClientFetchConfig.default()), http.DnsLookup } {
+        let req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 })
+        let req = match user_agent {
+            .Some(ua) => {
+                let with_ua: Result<http.ClientRequest, http.InvalidHeader> = try {
+                    req.with_header("User-Agent", ua)?
+                }
+                match with_ua {
+                    .Ok(r) => r,
+                    .Err(_) => fail drac.Error.new(.ApiUnavailable, "curl request failed: A libcurl function was given a bad argument"),
+                }
+            },
+            .None => req,
+        }
+        let resp = http.Client.execute(req) catch {
+            err => fail drac.Error.new(.ApiUnavailable, wf_curl_error(err)),
+        }
+        (resp.status, resp.body)
+    }
+}
+
+priv fn wf_token_of_kind(k: std.json.Kind) -> std.json.Token {
+    match k {
+        .Null => .Null,
+        .Bool => .True,
+        .Number => .Number,
+        .Str => .Str,
+        .Array => .OpenList,
+        .Object => .Open,
+    }
+}
+
+priv fn wf_pull_require_object(p: std.json.Pull) fails { std.json.Bad } {
+    let k = p.peek_kind() catch { e => fail e }
+    match k {
+        .Object => {},
+        _ => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: wf_token_of_kind(k) },
+    }
+}
+
+priv fn wf_pull_require_array(p: std.json.Pull) fails { std.json.Bad } {
+    let k = p.peek_kind() catch { e => fail e }
+    match k {
+        .Array => {},
+        _ => fail std.json.Bad { at: p.offset(), field: .None, expected: "an array", found: wf_token_of_kind(k) },
+    }
+}
+
+priv fn wf_pull_as_f64(mut p: std.json.Pull) -> f64 fails { std.json.Bad } {
+    p.read_f64() catch { e => fail e }
+}
+
+// Mirrors glz::atoi for signed integers: optional '-', no leading zero, and an optional
+// exponent that glaze accepts on integer fields ("3e2" is 300). The third element is how far
+// glaze's iterator advanced, which is where a parse failure is reported.
+priv fn wf_atoi_glaze(raw: [u8], bits: u64) -> (bool, i64, u64) {
+    let n = raw.len()
+    let i: u64 = 0
+    let neg = false
+    if i < n && raw[i] == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n || raw[i] < '0' || raw[i] > '9' {
+        return (false, 0, 0)
+    }
+    let max_pos: u64 = if bits == 32 { 2147483647 } else { 9223372036854775807 }
+    let limit: u64 = if neg {
+        if bits == 32 { 2147483648 } else { 9223372036854775808 }
+    } else {
+        max_pos
+    }
+    let first = raw[i]
+    let mag: u64 = (first - '0').to_u64()
+    i += 1
+    if i < n && raw[i] >= '0' && raw[i] <= '9' {
+        if first == '0' {
+            return (false, 0, 0)
+        }
+        let overflow = false
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            let d = (raw[i] - '0').to_u64()
+            if mag > (limit - d) / 10 {
+                overflow = true
+                break
+            }
+            mag = mag * 10 + d
+            i += 1
+        }
+        if overflow {
+            return (false, 0, 0)
+        }
+    }
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1
+        if i < n && raw[i] == '+' {
+            i += 1
+        }
+        if i >= n || raw[i] < '0' || raw[i] > '9' {
+            return (false, 0, i)
+        }
+        let exp: u64 = 0
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            let d = (raw[i] - '0').to_u64()
+            if exp < 1000 {
+                exp = exp * 10 + d
+                if exp > 1000 {
+                    exp = 1000
+                }
+            }
+            i += 1
+        }
+        let exp_limit: u64 = if bits == 32 { 9 } else { 18 }
+        if exp > exp_limit {
+            if mag == 0 {
+                return (true, 0, i)
+            }
+            return (false, 0, i)
+        }
+        let mult: u64 = 1
+        let e: u64 = 0
+        while e < exp {
+            mult *= 10
+            e += 1
+        }
+        if mag > limit / mult {
+            return (false, 0, i)
+        }
+        mag = mag * mult
+    } else if i < n && raw[i] == '.' {
+        return (false, 0, i)
+    }
+    if neg {
+        if mag == 0 {
+            return (true, 0, i)
+        }
+        if mag > max_pos + 1 {
+            return (false, 0, i)
+        }
+        return (true, 0 - mag.to_i64(), i)
+    }
+    if mag > max_pos {
+        return (false, 0, i)
+    }
+    (true, mag.to_i64(), i)
+}
+
+priv fn wf_pull_as_i64(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    let start = p.offset()
+    let raw = p.read_raw() catch { e => fail e }
+    let (ok, v, off) = wf_atoi_glaze(raw, 64)
+    if !ok {
+        fail std.json.Bad { at: start + off, field: .None, expected: "i64", found: .Number }
+    }
+    v
+}
+
+priv fn wf_pull_as_i32(mut p: std.json.Pull) -> i32 fails { std.json.Bad } {
+    let start = p.offset()
+    let raw = p.read_raw() catch { e => fail e }
+    let (ok, v, off) = wf_atoi_glaze(raw, 32)
+    if !ok {
+        fail std.json.Bad { at: start + off, field: .None, expected: "i32", found: .Number }
+    }
+    v.to_i32()
+}
+
+priv fn wf_pull_as_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    p.read_str() catch { e => fail e }
+}
+
+// ---- Providers ---------------------------------------------------------------------------------
+
+priv fn wf_metno_description(symbol: str) -> Option<str> {
+    if symbol == "clearsky" { return .Some("clear sky") }
+    if symbol == "fair" { return .Some("fair") }
+    if symbol == "partlycloudy" { return .Some("partly cloudy") }
+    if symbol == "cloudy" { return .Some("cloudy") }
+    if symbol == "fog" { return .Some("fog") }
+    if symbol == "lightrain" { return .Some("light rain") }
+    if symbol == "lightrainshowers" { return .Some("light rain showers") }
+    if symbol == "lightrainandthunder" { return .Some("light rain and thunder") }
+    if symbol == "rain" { return .Some("rain") }
+    if symbol == "rainshowers" { return .Some("rain showers") }
+    if symbol == "rainandthunder" { return .Some("rain and thunder") }
+    if symbol == "heavyrain" { return .Some("heavy rain") }
+    if symbol == "heavyrainshowers" { return .Some("heavy rain showers") }
+    if symbol == "heavyrainandthunder" { return .Some("heavy rain and thunder") }
+    if symbol == "lightsleet" { return .Some("light sleet") }
+    if symbol == "lightsleetshowers" { return .Some("light sleet showers") }
+    if symbol == "lightsleetandthunder" { return .Some("light sleet and thunder") }
+    if symbol == "sleet" { return .Some("sleet") }
+    if symbol == "sleetshowers" { return .Some("sleet showers") }
+    if symbol == "sleetandthunder" { return .Some("sleet and thunder") }
+    if symbol == "heavysleet" { return .Some("heavy sleet") }
+    if symbol == "heavysleetshowers" { return .Some("heavy sleet showers") }
+    if symbol == "heavysleetandthunder" { return .Some("heavy sleet and thunder") }
+    if symbol == "lightsnow" { return .Some("light snow") }
+    if symbol == "lightsnowshowers" { return .Some("light snow showers") }
+    if symbol == "lightsnowandthunder" { return .Some("light snow and thunder") }
+    if symbol == "snow" { return .Some("snow") }
+    if symbol == "snowshowers" { return .Some("snow showers") }
+    if symbol == "snowandthunder" { return .Some("snow and thunder") }
+    if symbol == "heavysnow" { return .Some("heavy snow") }
+    if symbol == "heavysnowshowers" { return .Some("heavy snow showers") }
+    if symbol == "heavysnowandthunder" { return .Some("heavy snow and thunder") }
+    .None
+}
+
+priv fn wf_strip_time_of_day(symbol: str) -> str {
+    if symbol.len() > 4 && symbol.ends_with("_day") {
+        let v: view str = symbol[0..symbol.len() - 4]
+        return v.to_owned()
+    }
+    if symbol.len() > 6 && symbol.ends_with("_night") {
+        let v: view str = symbol[0..symbol.len() - 6]
+        return v.to_owned()
+    }
+    if symbol.len() > 14 && symbol.ends_with("_polartwilight") {
+        let v: view str = symbol[0..symbol.len() - 14]
+        return v.to_owned()
+    }
+    symbol.clone()
+}
+
+priv fn wf_openmeteo_description(code: i32) -> str {
+    if code == 0 { return "clear sky" }
+    if code == 1 { return "mainly clear" }
+    if code == 2 { return "partly cloudy" }
+    if code == 3 { return "overcast" }
+    if code == 45 || code == 48 { return "fog" }
+    if code >= 51 && code <= 55 { return "drizzle" }
+    if code == 56 || code == 57 { return "freezing drizzle" }
+    if code >= 61 && code <= 65 { return "rain" }
+    if code == 66 || code == 67 { return "freezing rain" }
+    if code >= 71 && code <= 75 { return "snow fall" }
+    if code == 77 { return "snow grains" }
+    if code >= 80 && code <= 82 { return "rain showers" }
+    if code == 85 || code == 86 { return "snow showers" }
+    if code == 95 { return "thunderstorm" }
+    if code >= 96 && code <= 99 { return "thunderstorm with hail" }
+    "unknown"
+}
+
+priv fn wf_escape(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(text.len() * 3)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '.' || b == '_' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            let hi = b >> 4
+            let lo = b & 0x0f
+            out.push_byte(hex.byte(hi.to_u64()))
+            out.push_byte(hex.byte(lo.to_u64()))
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn wf_parse_openmeteo_current(mut p: std.json.Pull, mut temp: Option<f64>, mut code: Option<i32>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let which: u8 = if std.json.key_eq(raw, "temperature") {
+                    1
+                } else if std.json.key_eq(raw, "weathercode") {
+                    2
+                } else if std.json.key_eq(raw, "time") {
+                    3
+                } else {
+                    0
+                }
+                if which == 1 {
+                    temp = .Some(wf_pull_as_f64(mut p)?)
+                } else if which == 2 {
+                    code = .Some(wf_pull_as_i32(mut p)?)
+                } else if which == 3 {
+                    let _ = wf_pull_as_str(mut p)?
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv struct WfOpenMeteo {
+    temp: Option<f64>
+    code: Option<i32>
+    /// Why the service refused, in an error reply.
+    reason: Option<str>
+}
+
+priv fn wf_parse_openmeteo(body: [u8]) -> WfOpenMeteo fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    let rk: Option<std.json.Kind> = p.next_doc() catch { e => fail e }
+    let kind = match rk {
+        .Some(k) => k,
+        .None => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: .End },
+    }
+    match kind {
+        .Object => {
+            p.enter_object() catch { e => fail e }
+        },
+        _ => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: wf_token_of_kind(kind) },
+    }
+    let temp: Option<f64> = .None
+    let code: Option<i32> = .None
+    let reason: Option<str> = .None
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let which: u8 = if std.json.key_eq(raw, "current_weather") {
+                    1
+                } else if std.json.key_eq(raw, "reason") {
+                    2
+                } else {
+                    0
+                }
+                if which == 1 {
+                    wf_parse_openmeteo_current(mut p, mut temp, mut code)?
+                } else if which == 2 {
+                    reason = .Some(wf_pull_as_str(mut p)?)
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    WfOpenMeteo { temp, code, reason }
+}
+
+priv fn wf_parse_metno_details(mut p: std.json.Pull, mut temp: Option<f64>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let hit: bool = std.json.key_eq(raw, "air_temperature")
+                if hit {
+                    temp = .Some(wf_pull_as_f64(mut p)?)
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv fn wf_parse_metno_instant(mut p: std.json.Pull, mut temp: Option<f64>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let hit: bool = std.json.key_eq(raw, "details")
+                if hit {
+                    wf_parse_metno_details(mut p, mut temp)?
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv fn wf_parse_metno_summary(mut p: std.json.Pull, mut symbol: Option<str>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let hit: bool = std.json.key_eq(raw, "symbol_code")
+                if hit {
+                    symbol = .Some(wf_pull_as_str(mut p)?)
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv fn wf_parse_metno_next1h(mut p: std.json.Pull, mut symbol: Option<str>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let hit: bool = std.json.key_eq(raw, "summary")
+                if hit {
+                    wf_parse_metno_summary(mut p, mut symbol)?
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv fn wf_parse_metno_data(mut p: std.json.Pull, mut temp: Option<f64>, mut symbol: Option<str>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let which: u8 = if std.json.key_eq(raw, "instant") {
+                    1
+                } else if std.json.key_eq(raw, "next_1_hours") {
+                    2
+                } else {
+                    0
+                }
+                if which == 1 {
+                    wf_parse_metno_instant(mut p, mut temp)?
+                } else if which == 2 {
+                    let k = p.peek_kind() catch { e => fail e }
+                    match k {
+                        .Null => {
+                            p.read_null() catch { e => fail e }
+                            symbol = .None
+                        },
+                        .Object => {
+                            wf_parse_metno_next1h(mut p, mut symbol)?
+                        },
+                        _ => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: wf_token_of_kind(k) },
+                    }
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv fn wf_parse_metno_timeseries_entry(mut p: std.json.Pull, mut temp: Option<f64>, mut symbol: Option<str>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let which: u8 = if std.json.key_eq(raw, "time") {
+                    1
+                } else if std.json.key_eq(raw, "data") {
+                    2
+                } else {
+                    0
+                }
+                if which == 1 {
+                    let _ = wf_pull_as_str(mut p)?
+                } else if which == 2 {
+                    wf_parse_metno_data(mut p, mut temp, mut symbol)?
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv fn wf_parse_metno(body: [u8]) -> (bool, Option<f64>, Option<str>) fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    let rk: Option<std.json.Kind> = p.next_doc() catch { e => fail e }
+    let kind = match rk {
+        .Some(k) => k,
+        .None => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: .End },
+    }
+    match kind {
+        .Object => {
+            p.enter_object() catch { e => fail e }
+        },
+        _ => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: wf_token_of_kind(kind) },
+    }
+    let temp: Option<f64> = .None
+    let symbol: Option<str> = .None
+    let have = false
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let is_props: bool = std.json.key_eq(raw, "properties")
+                if is_props {
+                    wf_pull_require_object(p)?
+                    p.enter_object() catch { e => fail e }
+                    let pmore = true
+                    while pmore {
+                        let pkey: Option<[u8]> = p.next_field_key() catch { e => fail e }
+                        match pkey {
+                            .Some(praw) => {
+                                let is_ts: bool = std.json.key_eq(praw, "timeseries")
+                                if is_ts {
+                                    wf_pull_require_array(p)?
+                                    p.enter_array() catch { e => fail e }
+                                    temp = .None
+                                    symbol = .None
+                                    have = false
+                                    let first = true
+                                    let amore = true
+                                    while amore {
+                                        let ek: Option<std.json.Kind> = p.next_elem_kind() catch { e => fail e }
+                                        match ek {
+                                            .Some(_) => {
+                                                let e_temp: Option<f64> = .None
+                                                let e_symbol: Option<str> = .None
+                                                wf_parse_metno_timeseries_entry(mut p, mut e_temp, mut e_symbol)?
+                                                if first {
+                                                    temp = e_temp
+                                                    symbol = e_symbol
+                                                    have = true
+                                                    first = false
+                                                }
+                                            },
+                                            .None => {
+                                                amore = false
+                                            },
+                                        }
+                                    }
+                                } else {
+                                    p.skip_value() catch { e => fail e }
+                                }
+                            },
+                            .None => {
+                                pmore = false
+                            },
+                        }
+                    }
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    (have, temp, symbol)
+}
+
+priv fn wf_parse_owm_weather_entry(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let desc = ""
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let hit: bool = std.json.key_eq(raw, "description")
+                if hit {
+                    desc = wf_pull_as_str(mut p)?
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    desc
+}
+
+priv fn wf_parse_owm_main(mut p: std.json.Pull, mut temp: Option<f64>) fails { std.json.Bad } {
+    wf_pull_require_object(p)?
+    p.enter_object() catch { e => fail e }
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let hit: bool = std.json.key_eq(raw, "temp")
+                if hit {
+                    temp = .Some(wf_pull_as_f64(mut p)?)
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+priv struct WfOwmParsed {
+    temp: Option<f64>
+    description: Option<str>
+    name: str
+    cod: Option<i32>
+    message: Option<str>
+}
+
+priv fn wf_parse_owm(body: [u8]) -> WfOwmParsed fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    let rk: Option<std.json.Kind> = p.next_doc() catch { e => fail e }
+    let kind = match rk {
+        .Some(k) => k,
+        .None => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: .End },
+    }
+    match kind {
+        .Object => {
+            p.enter_object() catch { e => fail e }
+        },
+        _ => fail std.json.Bad { at: p.offset(), field: .None, expected: "an object", found: wf_token_of_kind(kind) },
+    }
+    let temp: Option<f64> = .None
+    let desc: Option<str> = .None
+    let name = ""
+    let cod: Option<i32> = .None
+    let message: Option<str> = .None
+    let more = true
+    while more {
+        let key: Option<[u8]> = p.next_field_key() catch { e => fail e }
+        match key {
+            .Some(raw) => {
+                let which: u8 = if std.json.key_eq(raw, "main") {
+                    1
+                } else if std.json.key_eq(raw, "weather") {
+                    2
+                } else if std.json.key_eq(raw, "name") {
+                    3
+                } else if std.json.key_eq(raw, "dt") {
+                    4
+                } else if std.json.key_eq(raw, "cod") {
+                    5
+                } else if std.json.key_eq(raw, "message") {
+                    6
+                } else {
+                    0
+                }
+                if which == 1 {
+                    wf_parse_owm_main(mut p, mut temp)?
+                } else if which == 2 {
+                    wf_pull_require_array(p)?
+                    p.enter_array() catch { e => fail e }
+                    desc = .None
+                    let first = true
+                    let amore = true
+                    while amore {
+                        let ek: Option<std.json.Kind> = p.next_elem_kind() catch { e => fail e }
+                        match ek {
+                            .Some(_) => {
+                                let d = wf_parse_owm_weather_entry(mut p)?
+                                if first {
+                                    desc = .Some(d)
+                                    first = false
+                                }
+                            },
+                            .None => {
+                                amore = false
+                            },
+                        }
+                    }
+                } else if which == 3 {
+                    name = wf_pull_as_str(mut p)?
+                } else if which == 4 {
+                    let _ = wf_pull_as_i64(mut p)?
+                } else if which == 5 {
+                    let k = p.peek_kind() catch { e => fail e }
+                    match k {
+                        .Null => {
+                            p.read_null() catch { e => fail e }
+                            cod = .None
+                        },
+                        // Some errors send the code as text: {"cod":"404"}.
+                        .Str => {
+                            cod = .Some((std.text.parse_u64(wf_pull_as_str(mut p)?) ?? 0).to_i32())
+                        },
+                        _ => {
+                            cod = .Some(wf_pull_as_i32(mut p)?)
+                        },
+                    }
+                } else if which == 6 {
+                    let k = p.peek_kind() catch { e => fail e }
+                    match k {
+                        .Null => {
+                            p.read_null() catch { e => fail e }
+                            message = .None
+                        },
+                        _ => {
+                            message = .Some(wf_pull_as_str(mut p)?)
+                        },
+                    }
+                } else {
+                    p.skip_value() catch { e => fail e }
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    WfOwmParsed { temp, description: desc, name, cod, message }
+}
+
+priv fn wf_owm_weather(move parsed: WfOwmParsed, status: u16, units: UnitSystem) -> WeatherData fails { drac.Error } {
+    let WfOwmParsed { temp, description, name, cod, message } = parsed
+    if cod is .Some(cval) && cval != 200 {
+        let msg = std.text.with_capacity(96)
+        std.text.push(mut msg, "OpenWeatherMap API error")
+        if message is .Some(mtext) && !mtext.is_empty() {
+            std.text.push(mut msg, " (")
+            std.text.push_i64(mut msg, cval.to_i64())
+            std.text.push(mut msg, "): ")
+            std.text.push(mut msg, mtext)
+        } else {
+            std.text.push(mut msg, " (Code: ")
+            std.text.push_i64(mut msg, cval.to_i64())
+            std.text.push_byte(mut msg, ')')
+        }
+        if cval == 401 {
+            fail drac.Error.new(.PermissionDenied, msg)
+        } else if cval == 404 {
+            fail drac.Error.new(.NotFound, msg)
+        } else {
+            fail drac.Error.new(.ApiUnavailable, msg)
+        }
+    }
+    if temp is .None { fail wf_no_reading("OpenWeatherMap", status) }
+    WeatherData {
+        temperature: temp,
+        description,
+        location: if name.is_empty() { .None } else { .Some(name) },
+        units,
+    }
+}
+
+/// The error for a well-formed reply without a temperature.
+priv fn wf_no_reading(provider: str, status: u16) -> drac.Error {
+    if status >= 400 { return drac.Error.new(.ApiUnavailable, "$provider returned HTTP $status") }
+    drac.Error.new(.ParseError, "No current weather in the $provider response")
+}
+
+priv fn wf_parse_failure(provider: str, status: u16, body: [u8], b: std.json.Bad) -> drac.Error {
+    // An error page rather than a reading; its syntax isn't the news.
+    if status >= 400 { return wf_no_reading(provider, status) }
+    let detail = drac.glaze.detail(body, b)
+    drac.Error.new(.ParseError, "Failed to parse ${provider} response: ${detail}")
+}
+
+pub fn wf_fetch_openmeteo(lat: f64, lon: f64, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let url = std.text.with_capacity(160)
+    std.text.push(mut url, "https://api.open-meteo.com/v1/forecast?latitude=")
+    std.text.push_f64_ties_even(mut url, lat, 4)
+    std.text.push(mut url, "&longitude=")
+    std.text.push_f64_ties_even(mut url, lon, 4)
+    std.text.push(mut url, "&current_weather=true&temperature_unit=")
+    std.text.push(mut url, if units is .Imperial { "fahrenheit" } else { "celsius" })
+    let (status, body) = wf_http_get(url, .None)?
+    wf_openmeteo_reading(status, body.view_of(), units)?
+}
+
+/// What an Open-Meteo reply says.
+priv fn wf_openmeteo_reading(status: u16, body: [u8], units: UnitSystem) -> WeatherData fails { drac.Error } {
+    let parsed: Result<WfOpenMeteo, std.json.Bad> = try { wf_parse_openmeteo(body)? }
+    match parsed {
+        .Ok(d) => {
+            if d.reason is .Some(reason) { fail drac.Error.new(.ApiUnavailable, "OpenMeteo API error: $reason") }
+            if d.temp is .None { fail wf_no_reading("OpenMeteo", status) }
+            let description: Option<str> = if d.code is .Some(code) { .Some(wf_openmeteo_description(code)) } else { .None }
+            WeatherData { temperature: d.temp, description, location: .None, units }
+        },
+        .Err(b) => fail wf_parse_failure("OpenMeteo", status, body, b),
+    }
+}
+
+pub fn wf_fetch_metno(lat: f64, lon: f64, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let url = std.text.with_capacity(128)
+    std.text.push(mut url, "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=")
+    std.text.push_f64_ties_even(mut url, lat, 4)
+    std.text.push(mut url, "&lon=")
+    std.text.push_f64_ties_even(mut url, lon, 4)
+    let (status, body) = wf_http_get(url, .Some("draconisplusplus-weather-plugin/1.0"))?
+    wf_metno_reading(status, body.view_of(), units)?
+}
+
+/// What a Met.no reply says.
+priv fn wf_metno_reading(status: u16, body: [u8], units: UnitSystem) -> WeatherData fails { drac.Error } {
+    let parsed: Result<(bool, Option<f64>, Option<str>), std.json.Bad> = try { wf_parse_metno(body)? }
+    let (have, temp, symbol) = match parsed {
+        .Ok(v) => v,
+        .Err(b) => fail wf_parse_failure("Met.no", status, body, b),
+    }
+    if !have {
+        if status >= 400 { fail wf_no_reading("Met.no", status) }
+        fail drac.Error.new(.ParseError, "No timeseries data in met.no response")
+    }
+    let .Some(celsius) = temp else { fail wf_no_reading("Met.no", status) }
+    let t = if units is .Imperial { (celsius * 9.0 / 5.0) + 32.0 } else { celsius }
+    let description: Option<str> = match symbol {
+        .Some(s) => {
+            let stripped = wf_strip_time_of_day(s)
+            let mapped = match wf_metno_description(stripped) {
+                .Some(d) => d,
+                .None => stripped,
+            }
+            if mapped.is_empty() { .None } else { .Some(mapped) }
+        },
+        .None => .None,
+    }
+    WeatherData { temperature: .Some(t), description, location: .None, units }
+}
+
+/// What an OpenWeatherMap reply says.
+priv fn wf_owm_reading(status: u16, body: [u8], units: UnitSystem) -> WeatherData fails { drac.Error } {
+    let parsed: Result<WfOwmParsed, std.json.Bad> = try { wf_parse_owm(body)? }
+    let owm = match parsed {
+        .Ok(v) => v,
+        .Err(b) => fail wf_parse_failure("OpenWeatherMap", status, body, b),
+    }
+    wf_owm_weather(move owm, status, units)?
+}
+
+pub fn wf_fetch_owm_city(city: str, api_key: str, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let url = std.text.with_capacity(160 + city.len() * 3 + api_key.len())
+    std.text.push(mut url, "https://api.openweathermap.org/data/2.5/weather?q=")
+    std.text.push(mut url, wf_escape(city))
+    std.text.push(mut url, "&appid=")
+    std.text.push(mut url, api_key)
+    std.text.push(mut url, "&units=")
+    std.text.push(mut url, if units is .Imperial { "imperial" } else { "metric" })
+    let (status, body) = wf_http_get(url, .None)?
+    wf_owm_reading(status, body.view_of(), units)?
+}
+
+pub fn wf_fetch_owm_coords(lat: f64, lon: f64, api_key: str, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let url = std.text.with_capacity(160 + api_key.len())
+    std.text.push(mut url, "https://api.openweathermap.org/data/2.5/weather?lat=")
+    std.text.push_f64_ties_even(mut url, lat, 3)
+    std.text.push(mut url, "&lon=")
+    std.text.push_f64_ties_even(mut url, lon, 3)
+    std.text.push(mut url, "&appid=")
+    std.text.push(mut url, api_key)
+    std.text.push(mut url, "&units=")
+    std.text.push(mut url, if units is .Imperial { "imperial" } else { "metric" })
+    let (status, body) = wf_http_get(url, .None)?
+    wf_owm_reading(status, body.view_of(), units)?
+}
+
+pub fn wf_fetch(move cfg: WeatherConfig) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+    let WeatherConfig { provider, units, coords, city, api_key, enabled: _ } = cfg
+    match provider {
+        .OpenMeteo => {
+            let .Some(c) = coords else {
+                fail drac.Error.new(.InvalidArgument, "OpenMeteo requires coordinates. Set [location] with lat and lon in weather.toml")
+            }
+            wf_fetch_openmeteo(c.lat, c.lon, units)?
+        },
+        .MetNo => {
+            let .Some(c) = coords else {
+                fail drac.Error.new(.InvalidArgument, "Met.no requires coordinates. Set [location] with lat and lon in weather.toml")
+            }
+            wf_fetch_metno(c.lat, c.lon, units)?
+        },
+        .OpenWeatherMap => {
+            let .Some(key) = api_key else {
+                fail drac.Error.new(.InvalidArgument, "OpenWeatherMap requires an API key. Set api_key in weather.toml")
+            }
+            if city is .Some(name) {
+                wf_fetch_owm_city(name, key, units)?
+            } else if coords is .Some(c) {
+                wf_fetch_owm_coords(c.lat, c.lon, key, units)?
+            } else {
+                fail drac.Error.new(.InvalidArgument, "No location (city or coordinates) provided for OpenWeatherMap")
+            }
+        },
+    }
+}

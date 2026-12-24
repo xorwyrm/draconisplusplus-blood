@@ -1,0 +1,13 @@
+.blood/
+__pycache__/
+/draconis-blood
+/out
+/result
+/bindings/c3/build/
+/bindings/csharp/**/bin/
+/bindings/csharp/**/obj/
+/bindings/kotlin/.gradle/
+/bindings/kotlin/build/
+/bindings/lua/build/
+/bindings/rust/Cargo.lock
+/bindings/rust/target/

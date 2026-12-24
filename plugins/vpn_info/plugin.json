@@ -1,0 +1,7 @@
+{
+  "name": "vpn_info",
+  "description": "Detects VPN-like network interfaces",
+  "type": "info_provider",
+  "platforms": ["linux", "darwin", "windows"],
+  "early_start": true
+}

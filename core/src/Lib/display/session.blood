@@ -1,0 +1,85 @@
+/// Picks Wayland, X11 or the system's own displays for the session at hand.
+namespace drac.display
+
+priv fn env_present(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn window_manager() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.window_manager()? }
+    if env_present("WAYLAND_DISPLAY") {
+        return drac.display.wayland.compositor()?
+    }
+    if env_present("DISPLAY") {
+        return drac.display.x11.window_manager()?
+    }
+    fail drac.Error.new(.NotFound, "No display server detected")
+}
+
+pub fn outputs() -> Vec<drac.DisplayInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.outputs()? }
+    if env_present("WAYLAND_DISPLAY") {
+        let wayland: Option<Vec<drac.DisplayInfo>> = try {
+            .Some(drac.display.wayland.outputs()?)
+        } catch {
+            drac.Error { .. } => .None,
+        }
+        if wayland is .Some(value) {
+            return value
+        }
+    }
+    if env_present("DISPLAY") {
+        let x11: Option<Vec<drac.DisplayInfo>> = try {
+            .Some(drac.display.x11.outputs(false)?)
+        } catch {
+            drac.Error { .. } => .None,
+        }
+        if x11 is .Some(value) {
+            return value
+        }
+    }
+    fail drac.Error.new(.NotFound, "No display server detected")
+}
+
+pub fn primary_output() -> drac.DisplayInfo needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .MacOs | .Windows { return drac.native.primary_output()? }
+    if env_present("WAYLAND_DISPLAY") {
+        let wayland: Option<drac.DisplayInfo> = try {
+            let list: Vec<drac.DisplayInfo> = drac.display.wayland.outputs_limit(1)?
+            if list.is_empty() {
+                .None
+            } else {
+                let first: drac.DisplayInfo = list[0].clone()
+                if first.width == 0 && first.height == 0 {
+                    .None
+                } else {
+                    .Some(first)
+                }
+            }
+        } catch {
+            drac.Error { .. } => .None,
+        }
+        if wayland is .Some(value) {
+            return value
+        }
+    }
+    if env_present("DISPLAY") {
+        let x11: Option<drac.DisplayInfo> = try {
+            let list: Vec<drac.DisplayInfo> = drac.display.x11.outputs(true)?
+            if list.is_empty() {
+                .None
+            } else {
+                .Some(list[0].clone())
+            }
+        } catch {
+            drac.Error { .. } => .None,
+        }
+        if x11 is .Some(value) {
+            return value
+        }
+    }
+    fail drac.Error.new(.NotFound, "No display server detected")
+}

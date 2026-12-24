@@ -1,0 +1,452 @@
+/// Container runtime discovery, API parsing and collection for the provider.
+namespace container_info
+
+/// A Docker-compatible container entry from `GET /containers/json`.
+@derive(std.Json)
+priv struct DockerContainer {
+    @std.Json(rename: "State") pub state: str = ""
+    @std.Json(rename: "Status") pub status: str = ""
+}
+
+/// The engine version fields of `GET /version` and `GET /libpod/version`.
+@derive(std.Json)
+priv struct DockerVersion {
+    @std.Json(rename: "Version") pub version: str = ""
+    @std.Json(rename: "ApiVersion") pub api_version: str = ""
+}
+
+/// One entry of LXD's recursive instance list.
+@derive(std.Json)
+priv struct LxdInstance {
+    @std.Json(rename: "type") pub instance_type: str = "container"
+    pub status: str = ""
+}
+
+/// The reply of `GET /1.0/instances?recursion=1`.
+@derive(std.Json)
+priv struct LxdInstancesResponse {
+    pub metadata: Vec<LxdInstance> = []
+}
+
+/// The API version in LXD's `GET /1.0` metadata.
+@derive(std.Json)
+priv struct LxdInfoMetadata {
+    pub api_version: str = ""
+}
+
+/// The reply of LXD's `GET /1.0`.
+@derive(std.Json)
+priv struct LxdInfoResponse {
+    pub metadata: LxdInfoMetadata = LxdInfoMetadata { api_version: "" }
+}
+
+@derive(Copy, Eq)
+priv enum RuntimeKind {
+    Docker
+    Podman
+}
+
+priv struct RuntimeInfo {
+    id: str
+    display_name: str
+    kind: str
+    available: bool = false
+    active: bool = false
+    running: u64 = 0
+    total: u64 = 0
+    version: str = ""
+    endpoint: str = ""
+    error: Option<str> = .None
+}
+
+priv struct ContainerInfoData {
+    active: bool = false
+    total_running: u64 = 0
+    total_containers: u64 = 0
+    runtimes: Vec<RuntimeInfo> = []
+}
+
+// ---- API replies -----------------------------------------------------------------------------
+
+priv fn parse_docker_containers(body: [u8]) -> (u64, u64) fails { drac.Error } {
+    let containers: Vec<DockerContainer> = std.json.decode_bytes<Vec<DockerContainer>>(body) catch {
+        e => fail drac.Error.new(.ParseError, "Failed to parse Docker-compatible containers response: ${drac.glaze.detail(body, e)}"),
+    }
+    let running: u64 = 0
+    for container in containers {
+        let state = std.text.ascii_lower_str(container.state)
+        let status = std.text.ascii_lower_str(container.status)
+        if state == "running" || std.text.starts_with(status, "up ") {
+            running += 1
+        }
+    }
+    (running, containers.len())
+}
+
+priv fn parse_docker_version(body: [u8]) -> str {
+    let version: DockerVersion = std.json.decode_bytes<DockerVersion>(body) catch {
+        e => {
+            let _ = e
+            return ""
+        },
+    }
+    if !version.version.is_empty() {
+        return version.version.clone()
+    }
+    version.api_version.clone()
+}
+
+priv fn parse_lxd_instances(body: [u8]) -> (u64, u64) fails { drac.Error } {
+    let response: LxdInstancesResponse = std.json.decode_bytes<LxdInstancesResponse>(body) catch {
+        e => fail drac.Error.new(.ParseError, "Failed to parse LXD instances response: ${drac.glaze.detail(body, e)}"),
+    }
+    let running: u64 = 0
+    let total: u64 = 0
+    for instance in response.metadata {
+        let kind = std.text.ascii_lower_str(instance.instance_type)
+        if !kind.is_empty() && kind != "container" {
+            continue
+        }
+        total += 1
+        if std.text.ascii_lower_str(instance.status) == "running" {
+            running += 1
+        }
+    }
+    (running, total)
+}
+
+priv fn parse_lxd_version(body: [u8]) -> str {
+    let response: LxdInfoResponse = std.json.decode_bytes<LxdInfoResponse>(body) catch {
+        e => {
+            let _ = e
+            return ""
+        },
+    }
+    response.metadata.api_version.clone()
+}
+
+// ---- Endpoints -------------------------------------------------------------------------------
+
+priv fn existing_socket(path: str) -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return .None }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        .Some(path.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn docker_endpoints() -> Vec<HttpEndpoint> needs { std.sys.Fs, std.sys.Env } {
+    let endpoints = Vec.new<HttpEndpoint>()
+    if std.os.target() is .Windows {
+        endpoints.push(HttpEndpoint {
+            id: "docker-npipe",
+            display: "Docker Engine",
+            url_base: "http://localhost",
+            unix_socket: "",
+            named_pipe: "\\\\.\\pipe\\docker_engine",
+        })
+        return endpoints
+    }
+    let paths: [str; 7] = [
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/run/user/1000/docker.sock",
+        "/var/run/docker-desktop/docker.sock",
+        "/run/docker-desktop/docker.sock",
+        "/var/run/colima/docker.sock",
+        "/var/run/lima/docker.sock",
+    ]
+    for path in paths {
+        if existing_socket(path) is .Some(sock) {
+            endpoints.push(HttpEndpoint {
+                id: "docker:${path}",
+                display: "Docker Engine",
+                url_base: "http://localhost",
+                unix_socket: sock,
+            })
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(runtime_dir) {
+        let path = "${runtime_dir}/docker.sock"
+        if existing_socket(path) is .Some(sock) {
+            endpoints.push(HttpEndpoint {
+                id: "docker:xdg",
+                display: "Docker Engine",
+                url_base: "http://localhost",
+                unix_socket: sock,
+            })
+        }
+    }
+    endpoints
+}
+
+priv fn podman_endpoints() -> Vec<HttpEndpoint> needs { std.sys.Fs, std.sys.Env } {
+    let endpoints = Vec.new<HttpEndpoint>()
+    if std.os.target() is .Windows { return endpoints }
+    let paths: [str; 3] = [
+        "/run/podman/podman.sock",
+        "/var/run/podman/podman.sock",
+        "/var/run/docker.sock",
+    ]
+    for path in paths {
+        if existing_socket(path) is .Some(sock) {
+            endpoints.push(HttpEndpoint {
+                id: "podman:${path}",
+                display: "Podman",
+                url_base: "http://d",
+                unix_socket: sock,
+            })
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(runtime_dir) {
+        let path = "${runtime_dir}/podman/podman.sock"
+        if existing_socket(path) is .Some(sock) {
+            endpoints.push(HttpEndpoint {
+                id: "podman:xdg",
+                display: "Podman",
+                url_base: "http://d",
+                unix_socket: sock,
+            })
+        }
+    }
+    endpoints
+}
+
+priv fn lxd_endpoints() -> Vec<HttpEndpoint> needs { std.sys.Fs } {
+    let endpoints = Vec.new<HttpEndpoint>()
+    if std.os.target() is .Windows { return endpoints }
+    let paths: [str; 3] = [
+        "/var/snap/lxd/common/lxd/unix.socket",
+        "/run/lxd/unix.socket",
+        "/var/lib/lxd/unix.socket",
+    ]
+    for path in paths {
+        if existing_socket(path) is .Some(sock) {
+            endpoints.push(HttpEndpoint {
+                id: "lxd:${path}",
+                display: "LXD",
+                url_base: "http://lxd",
+                unix_socket: sock,
+            })
+        }
+    }
+    endpoints
+}
+
+// ---- Collection ------------------------------------------------------------------------------
+
+priv fn collect_docker_like(kind: RuntimeKind, id: str, display: str, endpoints: Vec<HttpEndpoint>) -> RuntimeInfo needs { std.os.Libc, std.sys.Clock, drac.libc.Sys } {
+    let runtime = RuntimeInfo {
+        id: id.clone(),
+        display_name: display.clone(),
+        kind: if kind is .Docker { "docker" } else { "podman" },
+    }
+    if endpoints.len() == 0 {
+        runtime.error = .Some("No local API socket or named pipe found")
+        return runtime
+    }
+
+    let failures = Vec.new<str>()
+    for endpoint in endpoints {
+        runtime.endpoint = if endpoint.unix_socket.len() > 0 { endpoint.unix_socket.clone() } else { endpoint.named_pipe.clone() }
+
+        match (try http_get(endpoint, "/_ping")) {
+            .Ok(_) => {},
+            .Err(e) => {
+                failures.push(e.message.clone())
+                continue
+            },
+        }
+
+        let version_path = if kind is .Podman { "/libpod/version" } else { "/version" }
+        match (try http_get(endpoint, version_path)) {
+            .Ok(resp) => {
+                runtime.version = parse_docker_version(resp.body.view_of())
+            },
+            .Err(_) => {
+                if kind is .Podman {
+                    match (try http_get(endpoint, "/version")) {
+                        .Ok(fallback) => {
+                            runtime.version = parse_docker_version(fallback.body.view_of())
+                        },
+                        .Err(_) => {},
+                    }
+                }
+            },
+        }
+
+        let containers_resp = match (try http_get(endpoint, "/containers/json?all=true")) {
+            .Ok(resp) => resp,
+            .Err(e) => {
+                failures.push(e.message.clone())
+                continue
+            },
+        }
+
+        match (try parse_docker_containers(containers_resp.body.view_of())) {
+            .Ok(counts) => {
+                let running = counts.0
+                let total = counts.1
+                runtime.available = true
+                runtime.running = running
+                runtime.total = total
+                runtime.active = running > 0
+                runtime.error = .None
+                return runtime
+            },
+            .Err(e) => {
+                failures.push(e.message.clone())
+                continue
+            },
+        }
+    }
+
+    if failures.len() == 0 {
+        runtime.error = .Some("No usable endpoint found")
+    } else {
+        runtime.error = .Some(failures[0].clone())
+    }
+    runtime
+}
+
+priv fn collect_lxd() -> RuntimeInfo needs { std.sys.Fs, std.os.Libc, std.sys.Clock, drac.libc.Sys } {
+    let runtime = RuntimeInfo {
+        id: "lxd",
+        display_name: "LXD",
+        kind: "lxd",
+    }
+    let endpoints = lxd_endpoints()
+    if endpoints.len() == 0 {
+        runtime.error = .Some("No local LXD socket found")
+        return runtime
+    }
+
+    let failures = Vec.new<str>()
+    for endpoint in endpoints {
+        runtime.endpoint = endpoint.unix_socket.clone()
+
+        match (try http_get(endpoint, "/1.0")) {
+            .Ok(resp) => {
+                runtime.version = parse_lxd_version(resp.body.view_of())
+            },
+            .Err(_) => {},
+        }
+
+        let instances_resp = match (try http_get(endpoint, "/1.0/instances?recursion=1")) {
+            .Ok(resp) => resp,
+            .Err(e) => {
+                failures.push(e.message.clone())
+                continue
+            },
+        }
+
+        match (try parse_lxd_instances(instances_resp.body.view_of())) {
+            .Ok(counts) => {
+                let running = counts.0
+                let total = counts.1
+                runtime.available = true
+                runtime.running = running
+                runtime.total = total
+                runtime.active = running > 0
+                runtime.error = .None
+                return runtime
+            },
+            .Err(e) => {
+                failures.push(e.message.clone())
+                continue
+            },
+        }
+    }
+
+    if failures.len() == 0 {
+        runtime.error = .Some("No usable LXD endpoint found")
+    } else {
+        runtime.error = .Some(failures[0].clone())
+    }
+    runtime
+}
+
+priv fn collect_wsl_containers() -> RuntimeInfo needs { drac.libc.Sys } {
+    let runtime = RuntimeInfo {
+        id: "wsl",
+        display_name: "WSL Containers",
+        kind: "wsl",
+    }
+    if std.os.target() is .Windows {
+        let info = wsl_info()
+        runtime.endpoint = info.endpoint.clone()
+        runtime.version = info.version.clone()
+        runtime.running = info.running
+        runtime.total = info.total
+        runtime.available = info.available
+        runtime.active = info.active
+        if info.error.len() > 0 {
+            runtime.error = .Some(info.error.clone())
+        }
+        return runtime
+    }
+    runtime.error = .Some("No local WSL container API found")
+    runtime
+}
+
+priv fn collect_all_runtimes(config: ContainerInfoConfig) -> ContainerInfoData needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock, drac.libc.Sys } {
+    let data = ContainerInfoData {}
+    if backend_enabled(config, "docker") {
+        data.runtimes.push(collect_docker_like(.Docker, "docker", "Docker", docker_endpoints()))
+    }
+    if backend_enabled(config, "podman") {
+        data.runtimes.push(collect_docker_like(.Podman, "podman", "Podman", podman_endpoints()))
+    }
+    if backend_enabled(config, "wsl") {
+        data.runtimes.push(collect_wsl_containers())
+    }
+    if backend_enabled(config, "lxd") {
+        data.runtimes.push(collect_lxd())
+    }
+    let total_running: u64 = 0
+    let total_containers: u64 = 0
+    for runtime in data.runtimes {
+        total_running += runtime.running
+        total_containers += runtime.total
+    }
+    data.total_running = total_running
+    data.total_containers = total_containers
+    data.active = total_running > 0
+    data
+}
+
+priv fn is_absent_runtime_error(error: str) -> bool {
+    std.text.starts_with(error, "No local ") || std.text.starts_with(error, "No usable ")
+}
+
+priv fn runtime_diagnostics(data: ContainerInfoData) -> Vec<str> {
+    let diagnostics = Vec.new<str>()
+    let any_available = false
+    for runtime in data.runtimes {
+        if runtime.available {
+            any_available = true
+        }
+        if runtime.error is .Some(err) {
+            if !is_absent_runtime_error(err) {
+                diagnostics.push("${runtime.display_name}: $err")
+            }
+        }
+    }
+    if diagnostics.len() == 0 && !any_available {
+        diagnostics.push("No selected container backend is available through a supported local API")
+    }
+    diagnostics
+}
+
+priv fn join_diagnostics(diagnostics: Vec<str>) -> str {
+    let joined = ""
+    for diagnostic in diagnostics {
+        if joined.len() > 0 {
+            joined.push("; ")
+        }
+        joined.push(diagnostic)
+    }
+    joined
+}

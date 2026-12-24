@@ -1,0 +1,171 @@
+/// The C calls `std` does not cover, CPUID (`c/cpu.c`) and run-time plugin loading (`c/library.c`).
+namespace drac.libc
+
+/// `struct sysinfo` on 64-bit Linux.
+@repr(C)
+@derive(Copy)
+pub struct SysInfo {
+    pub uptime: i64
+    pub loads: [u64; 3]
+    pub total_ram: u64
+    pub free_ram: u64
+    pub shared_ram: u64
+    pub buffer_ram: u64
+    pub total_swap: u64
+    pub free_swap: u64
+    pub procs: u16
+    pub total_high: u64
+    pub free_high: u64
+    pub mem_unit: u32
+}
+
+/// `struct statvfs` on 64-bit Linux (glibc and musl), 112 bytes.
+@repr(C)
+@derive(Copy)
+pub struct StatVfs {
+    pub bsize: u64
+    pub frsize: u64
+    pub blocks: u64
+    pub bfree: u64
+    pub bavail: u64
+    pub files: u64
+    pub ffree: u64
+    pub favail: u64
+    pub fsid: u64
+    pub flag: u64
+    pub namemax: u64
+    priv spare: [u32; 6]
+}
+
+/// A CPUID brand string: NUL-padded, 48 bytes.
+@repr(C)
+@derive(Copy)
+pub struct CpuBrand { pub text: [u8; 48] }
+
+/// `cpu_set_t`: room for 1024 CPUs.
+@repr(C)
+@derive(Copy)
+pub struct CpuSet { pub bits: [u64; 16] }
+
+pub shareable extern service Sys {
+    @target(os: "linux")
+    fn sched_getaffinity(pid: i32, size: u64, mut set: CpuSet) -> i32 fails { std.os.Errno } = "sched_getaffinity"
+    @target(os: "linux")
+    fn sysinfo(mut info: SysInfo) -> i32 fails { std.os.Errno } = "sysinfo"
+    @target(os: "linux")
+    fn statvfs(path: std.ffi.CStr, mut st: StatVfs) -> i32 fails { std.os.Errno } = "statvfs"
+    @target(os: "linux", os: "macos")
+    fn getuid() -> u32 = "getuid"
+    /// Replaces the process, keeping its arguments; the errno when it couldn't (`c/become.c`, `c/macos.c`).
+    @target(os: "linux", os: "macos")
+    fn become(path: std.ffi.CStr) -> i32 = "drac_become"
+    /// 1 when filled in, 0 when the CPU has no brand string, -1 without CPUID.
+    @target(os: "linux")
+    fn cpu_brand(mut out: CpuBrand) -> i32 = "drac_cpu_brand"
+
+    /// 1 when this build can load plugin shared libraries (`c/library.c`); 0 for static musl.
+    fn library_supported() -> i32 = "drac_library_supported"
+    /// Opens the plugin at `path` and creates its instance; 0 on failure.
+    fn library_open(path: [u8], name: [u8]) -> u64 = "drac_library_open"
+    /// The text of the last failed `library_open`.
+    fn library_open_error(mut out: [u8]) -> i64 = "drac_library_open_error"
+    /// 0 for an internal failure, 1 for an ABI mismatch or a build that can't load plugins.
+    fn library_open_code() -> i32 = "drac_library_open_code"
+    /// Shuts the instance down when `shutdown_first` is 1, destroys it and unloads the library.
+    fn library_close(handle: u64, shutdown_first: i32) = "drac_library_close"
+    fn library_metadata(handle: u64, mut out: [u8]) -> i64 = "drac_library_metadata"
+    fn library_set_config(handle: u64, settings: [u8]) -> i32 = "drac_library_set_config"
+    fn library_is_enabled(handle: u64) -> i32 = "drac_library_is_enabled"
+    fn library_start(handle: u64, context: [u8], ignore_cache: bool) -> i32 = "drac_library_start"
+    fn library_error(handle: u64, mut out: [u8]) -> i64 = "drac_library_error"
+    fn library_collect(handle: u64) -> i32 = "drac_library_collect"
+    fn library_reading(handle: u64, mut out: [u8]) -> i64 = "drac_library_reading"
+    fn library_format(handle: u64, request: [u8]) -> i32 = "drac_library_format"
+    fn library_formatted(handle: u64, mut out: [u8]) -> i64 = "drac_library_formatted"
+
+    // The readouts macOS and Windows take through C (`c/native.h`), called by `native.blood`.
+    @target(os: "macos", os: "windows")
+    fn native_error(mut out: [u8]) -> i64 = "drac_native_error"
+    @target(os: "macos", os: "windows")
+    fn native_kernel(mut out: [u8]) -> i64 = "drac_native_kernel"
+    @target(os: "macos", os: "windows")
+    fn native_host(mut out: [u8]) -> i64 = "drac_native_host"
+    @target(os: "macos", os: "windows")
+    fn native_cpu_model(mut out: [u8]) -> i64 = "drac_native_cpu_model"
+    @target(os: "macos", os: "windows")
+    fn native_gpu_model(mut out: [u8]) -> i64 = "drac_native_gpu_model"
+    @target(os: "macos", os: "windows")
+    fn native_window_manager(mut out: [u8]) -> i64 = "drac_native_window_manager"
+    @target(os: "macos", os: "windows")
+    fn native_desktop(mut out: [u8]) -> i64 = "drac_native_desktop"
+    @target(os: "macos", os: "windows")
+    fn native_os(mut name: [u8], mut version: [u8]) -> i32 = "drac_native_os"
+    @target(os: "macos", os: "windows")
+    fn native_cpu_cores(mut physical: drac.native.U32, mut logical: drac.native.U32) -> i32 = "drac_native_cpu_cores"
+    @target(os: "macos", os: "windows")
+    fn native_memory(mut used: drac.native.U64, mut total: drac.native.U64) -> i32 = "drac_native_memory"
+    @target(os: "macos", os: "windows")
+    fn native_boot_mark(mut mark: drac.native.I64) -> i32 = "drac_native_boot_mark"
+    @target(os: "macos", os: "windows")
+    fn native_uptime(mut seconds: drac.native.I64) -> i32 = "drac_native_uptime"
+    @target(os: "macos", os: "windows")
+    fn native_battery(mut out: drac.native.Battery) -> i32 = "drac_native_battery"
+    @target(os: "macos", os: "windows")
+    fn native_disk_usage(mut used: drac.native.U64, mut total: drac.native.U64) -> i32 = "drac_native_disk_usage"
+    @target(os: "macos", os: "windows")
+    fn native_system_disk(mut out: drac.native.Disk) -> i32 = "drac_native_system_disk"
+    @target(os: "macos", os: "windows")
+    fn native_disk_by_path(path: std.ffi.CStr, mut out: drac.native.Disk) -> i32 = "drac_native_disk_by_path"
+    @target(os: "macos", os: "windows")
+    fn native_primary_iface(mut out: drac.native.Iface) -> i32 = "drac_native_primary_iface"
+    @target(os: "macos", os: "windows")
+    fn native_primary_display(mut out: drac.native.Display) -> i32 = "drac_native_primary_display"
+    @target(os: "macos", os: "windows")
+    fn native_disks(mut out: [drac.native.Disk], mut count: drac.native.U64) -> i32 = "drac_native_disks"
+    @target(os: "macos", os: "windows")
+    fn native_ifaces(mut out: [drac.native.Iface], mut count: drac.native.U64) -> i32 = "drac_native_ifaces"
+    @target(os: "macos", os: "windows")
+    fn native_displays(mut out: [drac.native.Display], mut count: drac.native.U64) -> i32 = "drac_native_displays"
+    @target(os: "windows")
+    fn native_shell(mut out: [u8]) -> i64 = "drac_native_shell"
+    @target(os: "windows")
+    fn native_user(mut out: [u8]) -> i64 = "drac_native_user"
+    @target(os: "windows")
+    fn native_console_size(mut columns: drac.native.U32, mut rows: drac.native.U32) -> i32 = "drac_native_console_size"
+    @target(os: "windows")
+    fn native_adapters(mut out: [drac.native.Iface], mut count: drac.native.U64) -> i32 = "drac_native_adapters"
+    fn native_has_ip(index: u32) -> i32 = "drac_native_has_ip"
+    /// Asks what is playing, for the now_playing plugin (`plugins/now_playing/c/`); 0 when it couldn't.
+    @target(os: "macos", os: "windows")
+    fn now_playing_start() -> u64 = "drac_now_playing_start"
+    /// Waits for the answer to a request, which this ends.
+    @target(os: "macos", os: "windows")
+    fn now_playing(request: u64, mut title: [u8], mut artist: [u8], mut album: [u8], mut present: drac.native.U8, mut err: [u8]) -> i32 = "drac_now_playing"
+
+    /// The container_info plugin's Windows queries (`plugins/container_info/c/container_info_windows.c`).
+    /// One named-pipe read; `timeout_ms` < 0 closes the handle.
+    @target(os: "windows")
+    fn container_pipe_get(handle: u64, path: [u8], request: [u8], timeout_ms: i32, mut buffer: [u8], mut next: drac.native.U64, mut error: drac.native.U32) -> i64 = "drac_container_pipe_get"
+    @target(os: "windows")
+    fn container_wslc(mut version: [u8], mut endpoint: [u8], mut error: [u8], mut running: drac.native.U64, mut total: drac.native.U64, mut available: drac.native.U8, mut active: drac.native.U8) = "drac_container_wslc"
+}
+
+pub fn sysinfo() -> SysInfo needs { Sys } fails { std.os.Errno } {
+    let info = SysInfo { uptime: 0, loads: [0; 3], total_ram: 0, free_ram: 0, shared_ram: 0, buffer_ram: 0, total_swap: 0, free_swap: 0, procs: 0, total_high: 0, free_high: 0, mem_unit: 0 }
+    let _ = Sys.sysinfo(mut info)?
+    info
+}
+
+pub fn statvfs(path: str) -> StatVfs needs { Sys } fails { std.os.Errno } {
+    if path == "/" { return statvfs_at(c"/")? }
+    provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        statvfs_at(name)?
+    }
+}
+
+priv fn statvfs_at(path: std.ffi.CStr) -> StatVfs needs { Sys } fails { std.os.Errno } {
+    let st = StatVfs { bsize: 0, frsize: 0, blocks: 0, bfree: 0, bavail: 0, files: 0, ffree: 0, favail: 0, fsid: 0, flag: 0, namemax: 0, spare: [0; 6] }
+    let _ = Sys.statvfs(path, mut st)?
+    st
+}

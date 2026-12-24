@@ -1,0 +1,583 @@
+/// A minimal HTTP/1.1 GET over a Unix domain socket for the local container runtime APIs.
+namespace container_info
+
+priv struct HttpEndpoint {
+    id: str
+    display: str
+    url_base: str
+    unix_socket: str
+    named_pipe: str = ""
+}
+
+priv struct HttpResponse {
+    status: i64
+    body: Vec<u8>
+}
+
+priv struct ResponseHead {
+    status: i64
+    chunked: bool
+    content_length: Option<u64>
+}
+
+priv const CONNECT_TIMEOUT_NS: u64 = 350 * 1_000_000
+priv const TOTAL_TIMEOUT_NS: u64 = 900 * 1_000_000
+
+priv fn wait_ready(raw: i32, events: i16, deadline: u64) -> bool needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    if std.os.target() is .Windows { return false }
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        let rem_ns = deadline - now
+        let rem_ms = (rem_ns + 999_999) / 1_000_000
+        let timeout_ms: i32 = if rem_ms > 2_147_483_647 { 2_147_483_647 } else { rem_ms.to_i32() }
+        let batch = std.os.poll_batch(raw, events)
+        let ready_opt: Option<i32> = try {
+            Option.Some(std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?)
+        } catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail e
+                }
+            }
+        }
+        if ready_opt is .Some(ready) {
+            if ready > 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn make_sockaddr(path: str) -> (std.os.SockAddrIn, u32) {
+    if std.os.target() is .Windows {
+        return (std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }, 0)
+    }
+    // Darwin starts `sockaddr_un` with its length and the one-byte family; Linux with the
+    // two-byte family, so there `len` holds 1 and `family` 0.
+    let sa_len: u8 = if std.os.target() is .MacOs { (3 + path.len).to_u8() } else { 1 }
+    let sa_family: u8 = if std.os.target() is .MacOs { 1 } else { 0 }
+    let sa = std.os.SockAddrIn { len: sa_len, family: sa_family, port: 0, addr: 0, zero: [0; 120] }
+    let i: u64 = 0
+    while i < path.len() {
+        let offset = 2 + i
+        let b = path.byte(i)
+        if offset == 2 {
+            sa.port = b.to_u16()
+        } else if offset == 3 {
+            sa.port = (sa.port & 0x00FF) | (b.to_u16() << 8)
+        } else if offset >= 4 && offset < 8 {
+            let shift = ((offset - 4) * 8).to_u32()
+            let bv = b.to_u32() << shift
+            let mask: u32 = 0xFFFF_FFFF - (0xFF << shift)
+            sa.addr = (sa.addr & mask) | bv
+        } else if offset >= 8 && offset < 128 {
+            sa.zero[offset - 8] = b
+        }
+        i += 1
+    }
+    let len: u32 = (2 + path.len() + 1).to_u32()
+    (sa, len)
+}
+
+priv fn url_host(url_base: str) -> str {
+    if std.text.starts_with(url_base, "http://") {
+        return url_base[7..].clone()
+    }
+    url_base.clone()
+}
+
+priv fn recv_more(raw: i32, mut buf: Vec<u8>, deadline: u64, display: str) -> bool needs { std.os.Libc, std.sys.Clock } fails { drac.Error } {
+    if std.os.target() is .Windows { return false }
+    let chunk: [u8; 8192] = [0; 8192]
+    while true {
+        if std.sys.Clock.now() >= deadline {
+            fail drac.Error.new(.ApiUnavailable, "${display}: Timeout was reached")
+        }
+        let got_opt: Option<i64> = try {
+            Option.Some(std.os.Libc.read(raw, mut chunk)?)
+        } catch {
+            e => {
+                if e.code == std.os.EAGAIN {
+                    let ready = wait_ready(raw, std.os.POLLIN, deadline) catch {
+                        std.os.Errno { .. } => fail drac.Error.new(.ApiUnavailable, "${display}: Failure when receiving data from the peer"),
+                    }
+                    if !ready {
+                        fail drac.Error.new(.ApiUnavailable, "${display}: Timeout was reached")
+                    }
+                    Option.None
+                } else if e.code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail drac.Error.new(.ApiUnavailable, "${display}: Failure when receiving data from the peer")
+                }
+            }
+        }
+        if got_opt is .Some(got) {
+            if got == 0 {
+                return false
+            }
+            let n = got.to_u64()
+            buf.push_bytes(chunk[0..n])
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `data` contains `needle` ignoring ASCII case.
+priv fn contains_ci(data: [u8], needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if needle.len() > data.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i + needle.len() <= data.len() {
+        if std.bytes.eq_ignore_ascii_case(data, i, i + needle.len(), needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_response_head(data: [u8], header_end: u64, display: str) -> ResponseHead fails { drac.Error } {
+    let line_end = std.bytes.find(data, 0, data.len(), "\r\n")
+    if line_end + 2 > data.len() {
+        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+    }
+    if line_end > header_end {
+        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+    }
+    if data.len() < 5 || data[0] != 'H' || data[1] != 'T' || data[2] != 'T' || data[3] != 'P' || data[4] != '/' {
+        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+    }
+    let pos: u64 = 5
+    while pos < line_end && data[pos] != ' ' {
+        pos += 1
+    }
+    if pos >= line_end {
+        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+    }
+    pos += 1
+    while pos < line_end && data[pos] == ' ' {
+        pos += 1
+    }
+    let status: i64 = 0
+    let digits: u64 = 0
+    while pos < line_end && data[pos] >= '0' && data[pos] <= '9' {
+        status = status * 10 + (data[pos] - '0').to_i64()
+        digits += 1
+        pos += 1
+    }
+    if digits != 3 {
+        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+    }
+
+    let chunked = false
+    let content_length: Option<u64> = .None
+    pos = line_end + 2
+    while pos < header_end {
+        let next = std.bytes.find(data, pos, header_end + 2, "\r\n")
+        if next > header_end {
+            fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+        }
+        let colon: u64 = pos
+        while colon < next && data[colon] != ':' {
+            colon += 1
+        }
+        if colon < next {
+            let vstart: u64 = colon + 1
+            let vend: u64 = next
+            while vstart < vend && (data[vstart] == ' ' || data[vstart] == '\t') {
+                vstart += 1
+            }
+            while vend > vstart && (data[vend - 1] == ' ' || data[vend - 1] == '\t') {
+                vend -= 1
+            }
+            if std.bytes.eq_ignore_ascii_case(data, pos, colon, "transfer-encoding") {
+                if contains_ci(data[vstart..vend], "chunked") {
+                    chunked = true
+                }
+            } else if std.bytes.eq_ignore_ascii_case(data, pos, colon, "content-length") {
+                if vstart >= vend {
+                    fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+                }
+                let cl: u64 = 0
+                let k = vstart
+                while k < vend {
+                    let b = data[k]
+                    if b < '0' || b > '9' {
+                        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+                    }
+                    let d = (b - '0').to_u64()
+                    if cl > (std.u64.MAX - d) / 10 {
+                        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+                    }
+                    cl = cl * 10 + d
+                    k += 1
+                }
+                if content_length is .Some(prev) {
+                    if prev != cl {
+                        fail drac.Error.new(.ApiUnavailable, "${display}: Weird server reply")
+                    }
+                }
+                content_length = .Some(cl)
+            }
+        }
+        pos = next + 2
+    }
+    ResponseHead { status, chunked, content_length }
+}
+
+priv enum Chunked {
+    Incomplete
+    Done(Vec<u8>)
+    Bad
+}
+
+priv fn decode_chunked(data: [u8]) -> Chunked {
+    let out = Vec.with_capacity_u8(data.len())
+    let pos: u64 = 0
+    let n = data.len()
+    while true {
+        let line_end = std.bytes.find(data, pos, n, "\r\n")
+        if line_end + 2 > n {
+            return .Incomplete
+        }
+        let size: u64 = 0
+        let digits: u64 = 0
+        let i = pos
+        while i < line_end {
+            let b = data[i]
+            let d: Option<u64> = if b >= '0' && b <= '9' {
+                .Some((b - '0').to_u64())
+            } else if b >= 'a' && b <= 'f' {
+                .Some((b - 'a' + 10).to_u64())
+            } else if b >= 'A' && b <= 'F' {
+                .Some((b - 'A' + 10).to_u64())
+            } else {
+                .None
+            }
+            let .Some(v) = d else {
+                break
+            }
+            if size > (std.u64.MAX - v) / 16 {
+                return .Bad
+            }
+            size = size * 16 + v
+            digits += 1
+            i += 1
+        }
+        if digits == 0 {
+            return .Bad
+        }
+        let data_start = line_end + 2
+        if size == 0 {
+            let tpos = data_start
+            while true {
+                let te = std.bytes.find(data, tpos, n, "\r\n")
+                if te + 2 > n {
+                    return .Incomplete
+                }
+                if te == tpos {
+                    return .Done(out)
+                }
+                tpos = te + 2
+            }
+        }
+        if size > n - data_start {
+            return .Incomplete
+        }
+        let after = data_start + size
+        if after + 2 > n {
+            return .Incomplete
+        }
+        if data[after] != '\r' || data[after + 1] != '\n' {
+            return .Bad
+        }
+        out.push_bytes(data[data_start..after])
+        pos = after + 2
+    }
+    .Bad
+}
+
+priv fn remaining_ms(deadline: u64) -> i32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        return 0
+    }
+    let rem_ns = deadline - now
+    let rem_ms = (rem_ns + 999_999) / 1_000_000
+    if rem_ms > 2_147_483_647 { 2_147_483_647 } else { rem_ms.to_i32() }
+}
+
+priv fn pipe_recv_more(mut transport: HttpTransport, mut buf: Vec<u8>, deadline: u64, display: str) -> bool needs { std.sys.Clock, drac.libc.Sys } fails { drac.Error } {
+    let chunk: [u8; 8192] = [0; 8192]
+    while true {
+        let timeout_ms = remaining_ms(deadline)
+        if timeout_ms <= 0 {
+            fail drac.Error.new(.ApiUnavailable, "${display}: Timeout was reached")
+        }
+        let error = drac.native.U32 { v: 0 }
+        let next = drac.native.U64 { v: 0 }
+        let got = drac.libc.Sys.container_pipe_get(transport.handle, transport.pipe_path.view_of(), transport.request.view_of(), timeout_ms, mut chunk, mut next, mut error)
+        transport.handle = next.v
+        if got < 0 {
+            if got == -1 {
+                fail drac.Error.new(.ApiUnavailable, "${display} pipe unavailable: ${error.v}")
+            }
+            if got == -2 {
+                fail drac.Error.new(.IoError, "${display} pipe write failed: ${error.v}")
+            }
+            if error.v == 1460 {
+                fail drac.Error.new(.ApiUnavailable, "${display}: Timeout was reached")
+            }
+            fail drac.Error.new(.ApiUnavailable, "${display}: Failure when receiving data from the peer")
+        }
+        if got == 0 {
+            return false
+        }
+        let n = got.to_u64()
+        buf.push_bytes(chunk[0..n])
+        return true
+    }
+    false
+}
+
+priv fn pipe_close(mut transport: HttpTransport) needs { drac.libc.Sys } {
+    if std.os.target() is .Windows && transport.handle != 0 {
+        let chunk: [u8; 1] = [0; 1]
+        let next = drac.native.U64 { v: 0 }
+        let error = drac.native.U32 { v: 0 }
+        let _ = drac.libc.Sys.container_pipe_get(transport.handle, transport.pipe_path.view_of(), transport.request.view_of(), -1, mut chunk, mut next, mut error)
+        transport.handle = 0
+    }
+}
+
+priv struct HttpTransport {
+    named_pipe: bool
+    raw: i32
+    handle: u64
+    pipe_path: Vec<u8>
+    request: Vec<u8>
+}
+
+priv fn transport_recv(mut transport: HttpTransport, mut buf: Vec<u8>, deadline: u64, display: str) -> bool needs { std.os.Libc, std.sys.Clock, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return pipe_recv_more(mut transport, mut buf, deadline, display)?
+    }
+    return recv_more(transport.raw, mut buf, deadline, display)?
+}
+
+priv fn read_http_response(
+    display: str,
+    total_deadline: u64,
+    mut transport: HttpTransport,
+) -> HttpResponse needs { std.os.Libc, std.sys.Clock, drac.libc.Sys } fails { drac.Error } {
+    let raw_body = Vec.with_capacity_u8(4096)
+    let eof = false
+    let status: i64 = 0
+    let chunked = false
+    let content_length: Option<u64> = .None
+    let body_start: u64 = 0
+    while true {
+        let header_end: Option<u64> = .None
+        while header_end.is_none() && !eof {
+            let at = std.bytes.find(raw_body.view_of(), 0, raw_body.len(), "\r\n\r\n")
+            if at + 4 <= raw_body.len() {
+                header_end = .Some(at)
+            } else if !transport_recv(mut transport, mut raw_body, total_deadline, display)? {
+                eof = true
+            }
+        }
+        let .Some(hend) = header_end else {
+            if transport.named_pipe {
+                fail drac.Error.new(.ParseError, "Named-pipe HTTP response did not contain headers")
+            }
+            if raw_body.len() == 0 {
+                fail drac.Error.new(.ApiUnavailable, "${display}: Empty reply from server")
+            }
+            fail drac.Error.new(.ApiUnavailable, "${display}: Failure when receiving data from the peer")
+        }
+        let head = parse_response_head(raw_body.view_of(), hend, display)?
+        let bs = hend + 4
+        if head.status >= 100 && head.status < 200 {
+            let rest = Vec.with_capacity_u8(raw_body.len() - bs)
+            rest.push_bytes(raw_body[bs..])
+            raw_body = rest
+            continue
+        }
+        status = head.status
+        chunked = head.chunked
+        content_length = head.content_length
+        body_start = bs
+        break
+    }
+
+    let body = Vec.new<u8>()
+    if status == 204 || status == 304 {
+        // These statuses carry no body even without a framing header.
+    } else if chunked {
+        while true {
+            match decode_chunked(raw_body[body_start..]) {
+                .Done(decoded) => {
+                    body = decoded
+                    break
+                },
+                .Bad => fail drac.Error.new(.ApiUnavailable, "${display}: Failure when receiving data from the peer"),
+                .Incomplete => {
+                    if !transport_recv(mut transport, mut raw_body, total_deadline, display)? {
+                        fail drac.Error.new(.ApiUnavailable, "${display}: Transferred a partial file")
+                    }
+                },
+            }
+        }
+    } else if content_length is .Some(want) {
+        while true {
+            let have = raw_body.len() - body_start
+            if have >= want {
+                body = Vec.with_capacity_u8(want)
+                body.push_bytes(raw_body[body_start..body_start + want])
+                break
+            }
+            if !transport_recv(mut transport, mut raw_body, total_deadline, display)? {
+                fail drac.Error.new(.ApiUnavailable, "${display}: Transferred a partial file")
+            }
+        }
+    } else {
+        while true {
+            if !transport_recv(mut transport, mut raw_body, total_deadline, display)? {
+                body = Vec.with_capacity_u8(raw_body.len() - body_start)
+                body.push_bytes(raw_body[body_start..])
+                break
+            }
+        }
+    }
+
+    if status >= 400 {
+        fail drac.Error.new(.ApiUnavailable, "${display} returned HTTP ${status}")
+    }
+    HttpResponse { status, body }
+}
+
+priv fn http_get_pipe(endpoint: HttpEndpoint, path: str) -> HttpResponse needs { std.os.Libc, std.sys.Clock, drac.libc.Sys } fails { drac.Error } {
+    let display = endpoint.display
+    let start = std.sys.Clock.now()
+    let total_deadline = start + TOTAL_TIMEOUT_NS
+    let host = url_host(endpoint.url_base)
+    let request = "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: draconisplusplus-container-info/1\r\nConnection: close\r\n\r\n"
+    let transport = HttpTransport {
+        named_pipe: true,
+        raw: 0,
+        handle: 0,
+        pipe_path: std.bytes.of_str(endpoint.named_pipe),
+        request: std.bytes.of_str(request),
+    }
+    defer pipe_close(mut transport)
+    return read_http_response(display, total_deadline, mut transport)?
+}
+
+priv fn http_get(endpoint: HttpEndpoint, path: str) -> HttpResponse needs { std.os.Libc, std.sys.Clock, drac.libc.Sys } fails { drac.Error } {
+    if std.os.target() is .Windows {
+        return http_get_pipe(endpoint, path)?
+    }
+    let display = endpoint.display
+    let start = std.sys.Clock.now()
+    let connect_deadline = start + CONNECT_TIMEOUT_NS
+    let total_deadline = start + TOTAL_TIMEOUT_NS
+    let sock_path = endpoint.unix_socket
+    if sock_path.len() == 0 || sock_path.len() + 1 > 108 {
+        fail drac.Error.new(.ApiUnavailable, "${display}: Couldn't connect to server")
+    }
+    let raw = std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK, 0) catch {
+        std.os.Errno { .. } => fail drac.Error.new(.ApiUnavailable, "${display}: Couldn't connect to server"),
+    }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+
+    if std.os.target() is .MacOs {
+        let setup_ok = try {
+            std.os.fcntl_nonblocking(raw, true)?
+            let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
+            true
+        } catch { std.os.Errno { .. } => false }
+        if !setup_ok {
+            fail drac.Error.new(.ApiUnavailable, "${display}: Couldn't connect to server")
+        }
+    }
+
+    let (sa, slen) = make_sockaddr(sock_path)
+    let conn_err: Option<std.os.Errno> = try {
+        let _ = std.os.Libc.connect(raw, sa, slen)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if conn_err is .Some(e) {
+        if e.code == std.os.EINPROGRESS {
+            let ready = wait_ready(raw, std.os.POLLOUT, connect_deadline) catch {
+                std.os.Errno { .. } => fail drac.Error.new(.ApiUnavailable, "${display}: Couldn't connect to server"),
+            }
+            if !ready {
+                fail drac.Error.new(.ApiUnavailable, "${display}: Timeout was reached")
+            }
+            let value = std.os.SockValue { bytes: [0; 128] }
+            let len = std.os.SockLen { len: 4 }
+            let _ = std.os.Libc.getsockopt(raw, std.os.SOL_SOCKET, std.os.SO_ERROR, mut value, mut len) catch {
+                std.os.Errno { .. } => fail drac.Error.new(.ApiUnavailable, "${display}: Couldn't connect to server"),
+            }
+            if value.load_u32_le(0) != 0 {
+                fail drac.Error.new(.ApiUnavailable, "${display}: Couldn't connect to server")
+            }
+        } else {
+            fail drac.Error.new(.ApiUnavailable, "${display}: Couldn't connect to server")
+        }
+    }
+
+    let host = url_host(endpoint.url_base)
+    let request = "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: draconisplusplus-container-info/1\r\nConnection: close\r\n\r\n"
+    let req_bytes = std.bytes.of_str(request)
+    let off: u64 = 0
+    while off < req_bytes.len() {
+        if std.sys.Clock.now() >= total_deadline {
+            fail drac.Error.new(.ApiUnavailable, "${display}: Timeout was reached")
+        }
+        let sent_opt: Option<u64> = try {
+            Option.Some(std.os.send(fd, req_bytes[off..])?)
+        } catch {
+            e => {
+                if e.code == std.os.EAGAIN {
+                    let ready = wait_ready(raw, std.os.POLLOUT, total_deadline) catch {
+                        std.os.Errno { .. } => fail drac.Error.new(.ApiUnavailable, "${display}: Failed sending data to the peer"),
+                    }
+                    if !ready {
+                        fail drac.Error.new(.ApiUnavailable, "${display}: Timeout was reached")
+                    }
+                    Option.None
+                } else if e.code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail drac.Error.new(.ApiUnavailable, "${display}: Failed sending data to the peer")
+                }
+            }
+        }
+        if sent_opt is .Some(sent) {
+            if sent == 0 {
+                fail drac.Error.new(.ApiUnavailable, "${display}: Failed sending data to the peer")
+            }
+            off += sent
+        }
+    }
+
+    let transport = HttpTransport { named_pipe: false, raw: raw, handle: 0, pipe_path: Vec.new(), request: Vec.new() }
+    return read_http_response(display, total_deadline, mut transport)?
+}
