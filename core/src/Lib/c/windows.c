@@ -582,13 +582,14 @@ int32_t drac_native_displays(drac_display *out, size_t max, uint64_t *count) {
             status = drac_fail(PARSE_ERROR, "Unexpected display mode type");
         } else {
             const DISPLAYCONFIG_VIDEO_SIGNAL_INFO *signal = &modes[target].targetMode.targetVideoSignalInfo;
-            double pixels = (double)signal->totalSize.cx * signal->totalSize.cy;
+            /* The signal's own rates are placeholders on virtual displays. */
+            const DISPLAYCONFIG_RATIONAL *rate = &paths[i].targetInfo.refreshRate;
             POINTL position = modes[source].sourceMode.position;
             if (*count < max)
                 out[*count] = (drac_display){ .id = paths[i].targetInfo.id,
                                               .width = signal->activeSize.cx,
                                               .height = signal->activeSize.cy,
-                                              .refresh_hz = pixels > 0 ? (double)signal->pixelRate / pixels : 0,
+                                              .refresh_hz = rate->Denominator > 0 ? (double)rate->Numerator / rate->Denominator : 0,
                                               .is_primary = position.x == 0 && position.y == 0 };
             (*count)++;
         }

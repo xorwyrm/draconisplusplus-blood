@@ -21,7 +21,8 @@ and [reliability](docs/reliability.md).
 
 ## Build
 
-You need Blood 0.0.21 or newer, Clang 16 or newer and Python 3.
+You need Blood 0.0.21 or newer, Clang 16 or newer and Python 3. On Windows, also
+Visual Studio's C++ tools, and Git Bash for `build.sh`.
 
 ```sh
 blood pkg fetch
@@ -44,9 +45,9 @@ asks Docker, Podman and LXD about their containers. Add it with
 
 ### Windows and Intel Macs
 
-`build.sh` can build for another system. For Windows it needs clang, lld and
-Microsoft's headers and libraries, which [xwin](https://github.com/Jake-Shadle/xwin)
-downloads under Microsoft's license:
+`build.sh` can build for another system. To build for Windows from Linux or macOS
+it needs clang, lld and Microsoft's headers and libraries, which
+[xwin](https://github.com/Jake-Shadle/xwin) downloads under Microsoft's license:
 
 ```sh
 xwin --accept-license splat --output ~/xwin

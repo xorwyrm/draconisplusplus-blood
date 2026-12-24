@@ -5,11 +5,12 @@ priv fn is_space(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-/// First line of a sysfs attribute below `dir`, with trailing ` \t\n\r` removed; `None` when unreadable.
-priv fn read_sys_at(dir: std.os.BorrowedDirFd, rel: [u8]) -> Option<str> needs { std.os.Libc } {
-    let fd = std.os.BorrowedDirFd.open_at_bytes(dir, rel, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch {
-        std.os.Errno { .. } => return .None,
-    }
+priv const PCI_DEVICES: str = "/sys/bus/pci/devices"
+
+/// The first line of attribute `name` of PCI device `device`, without trailing ` \t\n\r`; `None` when unreadable.
+priv fn read_sys(device: str, name: str) -> Option<str> needs { std.os.Libc } {
+    // Not relative to an open directory: Blood 0.0.21 can't build that for Windows.
+    let fd = open_ro("$PCI_DEVICES/$device/$name") catch { std.os.Errno { .. } => return .None }
     defer std.os.close_quiet(move fd)
     let buf: [u8; 256] = [0; 256]
     let got = std.os.BorrowedFd.read(std.os.Fd.borrow(fd), mut buf) catch { std.os.Errno { .. } => return .None }
@@ -365,7 +366,7 @@ priv fn clean_model(vendor: str, device: str) -> str {
 /// the devices that can't be one.
 pub fn model(list: Option<std.bytes.Bytes>) -> str needs { std.os.Libc, drac.libc.Sys } fails { drac.Error } {
     if std.os.target() is .MacOs | .Windows { return drac.native.gpu_model()? }
-    let dir_fd = std.os.DirFd.open_dir("/sys/bus/pci/devices") catch {
+    let dir_fd = std.os.DirFd.open_dir(PCI_DEVICES) catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT {
                 fail drac.Error.new(.NotFound, "PCI device path '/sys/bus/pci/devices' not found.")
@@ -374,26 +375,25 @@ pub fn model(list: Option<std.bytes.Bytes>) -> str needs { std.os.Libc, drac.lib
         },
     }
     defer std.os.DirFd.close_quiet(move dir_fd)
-    let bdir = std.os.DirFd.borrow_dir(dir_fd)
-    let names = drac.probe.os.names_in(std.os.BorrowedDirFd.raw_fd(bdir))
+    let names = drac.probe.os.names_in(std.os.BorrowedDirFd.raw_fd(std.os.DirFd.borrow_dir(dir_fd)))
     if list is .Some(l) {
         let likely = with_regions(l)
         for name in names {
-            if likely.contains(address_of(name)) && name_card(bdir, name) is .Some(card) { return card }
+            if likely.contains(address_of(name)) && name_card(name) is .Some(card) { return card }
         }
     }
     for name in names {
-        if name_card(bdir, name) is .Some(card) { return card }
+        if name_card(name) is .Some(card) { return card }
     }
     fail drac.Error.new(.NotFound, "No compatible GPU found in /sys/bus/pci/devices.")
 }
 
 /// The name of device `name` if it's a graphics card.
-priv fn name_card(bdir: std.os.BorrowedDirFd, name: str) -> Option<str> needs { std.os.Libc } {
-    let class = read_sys_at(bdir, std.bytes.of_str("$name/class")) ?? return .None
+priv fn name_card(name: str) -> Option<str> needs { std.os.Libc } {
+    let class = read_sys(name, "class") ?? return .None
     if !class.starts_with("0x03") { return .None }
-    let vendor = read_sys_at(bdir, std.bytes.of_str("$name/vendor")) ?? return .None
-    if read_sys_at(bdir, std.bytes.of_str("$name/device")) is .Some(device) && lookup_pci_names(vendor, device) is .Some(pair) {
+    let vendor = read_sys(name, "vendor") ?? return .None
+    if read_sys(name, "device") is .Some(device) && lookup_pci_names(vendor, device) is .Some(pair) {
         return .Some(clean_model(pair.0, pair.1))
     }
     if vendor == "0x1002" { return .Some("AMD") }

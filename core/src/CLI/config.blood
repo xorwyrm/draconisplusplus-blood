@@ -74,7 +74,7 @@ priv fn parent_dir(p: str) -> str {
     let i = p.len()
     while i > 0 {
         i -= 1
-        if p.byte(i) == '/' {
+        if p.byte(i) == '/' || (std.os.windows() && p.byte(i) == '\\') {
             if i == 0 { return "/" }
             let v: view str = p[0..i]
             return v.to_owned()
@@ -112,13 +112,13 @@ pub fn path() -> str needs { std.sys.Fs, std.sys.Env } {
 
 priv fn windows_path() -> str needs { std.sys.Fs, std.sys.Env } {
     let candidates: Vec<str> = []
-    if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) { candidates.push("$dir/draconis++/config.toml") }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) { candidates.push("$dir\\draconis++\\config.toml") }
     if std.sys.Env.var("USERPROFILE") is .Some(dir) {
-        candidates.push("$dir/.config/draconis++/config.toml")
-        candidates.push("$dir/AppData/Local/draconis++/config.toml")
+        candidates.push("$dir\\.config\\draconis++\\config.toml")
+        candidates.push("$dir\\AppData\\Local\\draconis++\\config.toml")
     }
-    if std.sys.Env.var("APPDATA") is .Some(dir) { candidates.push("$dir/draconis++/config.toml") }
-    candidates.push("./config.toml")
+    if std.sys.Env.var("APPDATA") is .Some(dir) { candidates.push("$dir\\draconis++\\config.toml") }
+    candidates.push(".\\config.toml")
     for candidate in candidates {
         if exists_quiet(candidate) { return candidate.clone() }
     }
