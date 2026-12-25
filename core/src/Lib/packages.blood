@@ -94,7 +94,7 @@ priv fn remember(mut cache: drac.cache.Cache, key: str, stamp: Option<str>, coun
 priv fn cache_key(pm_id: str) -> str { "pkg_count_$pm_id" }
 
 /// One manager's count, cached under `pkg_count_<id>` until its database changes.
-pub fn count(mut cache: drac.cache.Cache, m: Manager) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
+pub fn count(mut cache: drac.cache.Cache, m: Manager) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
     match m {
         .Cargo => count_cargo(mut cache)?
         .Nix => count_nix(mut cache)?
@@ -113,7 +113,7 @@ pub fn count(mut cache: drac.cache.Cache, m: Manager) -> u64 needs { std.sys.Fs,
 }
 
 /// The sum over `enabled`, failing only when every one of them failed.
-pub fn total(mut cache: drac.cache.Cache, enabled: Vec<Manager>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
+pub fn total(mut cache: drac.cache.Cache, enabled: Vec<Manager>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
     let total_count = 0u64
     let one_succeeded = false
 
@@ -146,7 +146,7 @@ priv fn absorb_result(res: Result<u64, drac.Error>, total_count: u64, one_succee
 }
 
 /// Each enabled manager's count by name; a manager that failed is logged and left out.
-pub fn get_individual_counts(mut cache: drac.cache.Cache, enabled: Vec<Manager>) -> Map<str, u64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
+pub fn get_individual_counts(mut cache: drac.cache.Cache, enabled: Vec<Manager>) -> Map<str, u64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys, std.Log } fails { drac.Error } {
     let counts = Map.new<str, u64>()
     let one_succeeded = false
 
@@ -214,7 +214,7 @@ pub fn count_dpkg(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sy
     count_directory(mut cache, "dpkg", "/var/lib/dpkg/info", .Some(".list"), false)?
 }
 
-pub fn count_moss(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn count_moss(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
     let count = get_count_from_db(mut cache, "moss", "/.moss/db/install", "SELECT COUNT(*) FROM meta")?
     if count > 0 { count - 1 } else { count }
 }
@@ -223,7 +223,7 @@ pub fn count_pacman(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.
     count_directory(mut cache, "pacman", "/var/lib/pacman/local", .None, true)?
 }
 
-pub fn count_rpm(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn count_rpm(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
     get_count_from_db(mut cache, "rpm", "/var/lib/rpm/rpmdb.sqlite", "SELECT COUNT(*) FROM Installtid")?
 }
 
@@ -274,7 +274,7 @@ priv fn count_homebrew_uncached() -> u64 needs { std.sys.Fs, std.Log } fails { d
 }
 
 /// MacPorts' installed ports, from its SQLite registry.
-pub fn count_macports(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn count_macports(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
     get_count_from_db(mut cache, "macports", "/opt/local/var/macports/registry/registry.db", "SELECT COUNT(*) FROM ports WHERE state='installed';")?
 }
 
@@ -310,7 +310,7 @@ priv fn count_folders(mut cache: drac.cache.Cache, pm_id: str, dir: str) -> u64 
 }
 
 /// WinGet's packages: the rows of `ids` in the database each of its sources has.
-pub fn count_winget(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn count_winget(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { drac.Error } {
     let .Some(local) = std.sys.Env.var("LOCALAPPDATA") else { fail drac.Error.new(.ConfigurationError, "LOCALAPPDATA is not set") }
     let state = "$local/Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState"
     let entries = std.sys.Fs.list(state) catch { std.sys.IoError { .. } => fail drac.Error.new(.NotFound, "WinGet is not installed") }
@@ -450,7 +450,7 @@ priv fn extension_matches(name: str, ext: str) -> bool {
     tail.len() == ext.len() && tail == ext
 }
 
-pub fn get_count_from_db(mut cache: drac.cache.Cache, pm_id: str, db_path: str, count_query: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn get_count_from_db(mut cache: drac.cache.Cache, pm_id: str, db_path: str, count_query: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { drac.Error } {
     let key = cache_key(pm_id)
     let stamp = stamp_of(cache, [db_path.clone(), "${db_path}-wal"])
     if known(mut cache, key, stamp) is .Some(v) { return v }
@@ -459,13 +459,11 @@ pub fn get_count_from_db(mut cache: drac.cache.Cache, pm_id: str, db_path: str, 
     v
 }
 
-priv fn count_db_uncached(pm_id: str, db_path: str, count_query: str) -> u64 needs { std.sys.Fs, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+priv fn count_db_uncached(pm_id: str, db_path: str, count_query: str) -> u64 needs { std.sys.Fs } fails { drac.Error } {
     let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(db_path))) {
         .Ok(st) => st
         .Err(_) => fail drac.Error.new(.NotFound, "$pm_id database not found at '$db_path' (file does not exist or access denied)")
     }
-
-    if drac.split.LEAN { fail drac.split.hand_over() }
 
     let db = bsqlite.Database.open(db_path) catch { e => {
         if e is .InvalidHeader || e is .Corrupt || e is .Truncated || e is .Unsupported {
@@ -556,7 +554,7 @@ priv fn sqlite_error_text(e: bsqlite.Error) -> str {
     }
 }
 
-pub fn count_nix(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
+pub fn count_nix(mut cache: drac.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
     if std.os.target() is .Windows { fail drac.Error.new(.NotSupported, "There is no Nix on Windows") }
     let key = cache_key("nix_profiles")
     let stamp = stamp_of(cache, nix_profiles())

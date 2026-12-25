@@ -30,8 +30,7 @@ priv fn wf_curl_error(err: http.ClientError) -> str {
 }
 
 /// The reply's status and body.
-pub fn wf_http_get(url: str, user_agent: Option<str>) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
-    if drac.split.LEAN { fail drac.split.hand_over() }
+pub fn wf_http_get(url: str, user_agent: Option<str>) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { drac.Error } {
     provide { http.ClientFetch(http.ClientFetchConfig.default()), http.DnsLookup } {
         let req = http.ClientRequest.get(url)
             .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 })
@@ -823,7 +822,7 @@ priv fn wf_parse_failure(provider: str, status: u16, body: [u8], b: std.json.Bad
     drac.Error.new(.ParseError, "Failed to parse ${provider} response: ${detail}")
 }
 
-pub fn wf_fetch_openmeteo(lat: f64, lon: f64, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn wf_fetch_openmeteo(lat: f64, lon: f64, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { drac.Error } {
     let url = std.text.with_capacity(160)
     std.text.push(mut url, "https://api.open-meteo.com/v1/forecast?latitude=")
     std.text.push_f64_ties_even(mut url, lat, 4)
@@ -849,7 +848,7 @@ priv fn wf_openmeteo_reading(status: u16, body: [u8], units: UnitSystem) -> Weat
     }
 }
 
-pub fn wf_fetch_metno(lat: f64, lon: f64, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn wf_fetch_metno(lat: f64, lon: f64, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { drac.Error } {
     let url = std.text.with_capacity(128)
     std.text.push(mut url, "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=")
     std.text.push_f64_ties_even(mut url, lat, 4)
@@ -896,7 +895,7 @@ priv fn wf_owm_reading(status: u16, body: [u8], units: UnitSystem) -> WeatherDat
     wf_owm_weather(move owm, status, units)?
 }
 
-pub fn wf_fetch_owm_city(city: str, api_key: str, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn wf_fetch_owm_city(city: str, api_key: str, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { drac.Error } {
     let url = std.text.with_capacity(160 + city.len() * 3 + api_key.len())
     std.text.push(mut url, "https://api.openweathermap.org/data/2.5/weather?q=")
     std.text.push(mut url, wf_escape(city))
@@ -908,7 +907,7 @@ pub fn wf_fetch_owm_city(city: str, api_key: str, units: UnitSystem) -> WeatherD
     wf_owm_reading(status, body.view_of(), units)?
 }
 
-pub fn wf_fetch_owm_coords(lat: f64, lon: f64, api_key: str, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn wf_fetch_owm_coords(lat: f64, lon: f64, api_key: str, units: UnitSystem) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { drac.Error } {
     let url = std.text.with_capacity(160 + api_key.len())
     std.text.push(mut url, "https://api.openweathermap.org/data/2.5/weather?lat=")
     std.text.push_f64_ties_even(mut url, lat, 3)
@@ -922,7 +921,7 @@ pub fn wf_fetch_owm_coords(lat: f64, lon: f64, api_key: str, units: UnitSystem) 
     wf_owm_reading(status, body.view_of(), units)?
 }
 
-pub fn wf_fetch(move cfg: WeatherConfig) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, drac.libc.Sys } fails { drac.Error } {
+pub fn wf_fetch(move cfg: WeatherConfig) -> WeatherData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { drac.Error } {
     let WeatherConfig { provider, units, coords, city, api_key, enabled: _ } = cfg
     match provider {
         .OpenMeteo => {

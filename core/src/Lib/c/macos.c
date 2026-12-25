@@ -6,7 +6,6 @@
 #include <CoreGraphics/CGDirectDisplay.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
-#include <crt_externs.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -27,7 +26,6 @@
 #include <sys/statvfs.h>
 #include <sys/sysctl.h>
 #include <time.h>
-#include <unistd.h>
 
 /* Being linked to any framework costs every start 2 ms, so they are loaded when first used: below, these
  * names stand for the functions found that way. */
@@ -538,20 +536,4 @@ int32_t drac_native_displays(drac_display *out, size_t max, uint64_t *count) {
     free(dyn_ids);
     *count = kept;
     return 0;
-}
-
-int32_t drac_become(const char *path) {
-    int argc = *_NSGetArgc();
-    char **argv = *_NSGetArgv();
-    if (argc < 0) argc = 0;
-    char **args = calloc((size_t)argc + 2, sizeof *args);
-    if (args == NULL) return ENOMEM;
-    args[0] = (char *)path;
-    for (int i = 1; i < argc; i++) args[i] = argv[i];
-    args[argc] = NULL;
-    execv(path, args);
-    int code = errno;
-    dprintf(2, "draconis-blood: can't start %s, which belongs beside this program: %s\n", path, strerror(code));
-    free(args);
-    return code;
 }

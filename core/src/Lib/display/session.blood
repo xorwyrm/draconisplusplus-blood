@@ -8,13 +8,37 @@ priv fn env_present(name: str) -> bool needs { std.sys.Env } {
     }
 }
 
+/// What people call the window manager behind an executable (Wayland) or `_NET_WM_NAME` (X11). Names
+/// that aren't listed are already right, such as `i3`, `niri` and `labwc`.
+priv fn display_name(move name: str) -> str {
+    match name {
+        // The wrapper starts KWin and owns its socket.
+        "kwin_wayland" | "kwin_wayland_wrapper" | "kwin_x11" => "KWin",
+        "gnome-shell" | "GNOME Shell" | "mutter" => "Mutter",
+        "cinnamon" | "Mutter (Muffin)" => "Muffin",
+        "gala" | "Mutter(Gala)" => "Gala",
+        "sway" => "Sway",
+        "hyprland" => "Hyprland",
+        "river" => "River",
+        "wayfire" => "Wayfire",
+        "weston" => "Weston",
+        "cosmic-comp" => "COSMIC",
+        "enlightenment" => "Enlightenment",
+        "gamescope" | "gamescope-wl" => "Gamescope",
+        "cage" => "Cage",
+        "phoc" => "Phoc",
+        "qtile" => "Qtile",
+        _ => name,
+    }
+}
+
 pub fn window_manager() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, drac.libc.Sys } fails { drac.Error } {
     if std.os.target() is .MacOs | .Windows { return drac.native.window_manager()? }
     if env_present("WAYLAND_DISPLAY") {
-        return drac.display.wayland.compositor()?
+        return display_name(drac.display.wayland.compositor()?)
     }
     if env_present("DISPLAY") {
-        return drac.display.x11.window_manager()?
+        return display_name(drac.display.x11.window_manager()?)
     }
     fail drac.Error.new(.NotFound, "No display server detected")
 }

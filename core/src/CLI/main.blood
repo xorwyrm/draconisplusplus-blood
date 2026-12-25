@@ -43,7 +43,6 @@ priv fn run_refresh(name: str) -> u8 needs { drac.Rt } {
 
 /// `--bake-config`: write the source file that compiles a config in.
 priv fn run_bake(opts: draconis.args.Options) -> u8 needs { drac.Rt } {
-    if drac.split.LEAN { return failed(drac.split.hand_over().message) }
     let problem = try {
         draconis.bake.bake(opts.bake_config, opts.bake_out)?
         return 0

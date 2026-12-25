@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the fastest draconis-blood for this machine: static, with a config.toml compiled in, tuned by
-# a profile of itself, and split in two (see core/src/Lib/split.blood). Install both files side by side.
+# a profile of itself.
 #
 #   ./build-fast.sh [--static NAME,...] [--plugins DIR]... CONFIG.toml OUTDIR
 #
@@ -29,7 +29,6 @@ python3 "$here/tools/plugin_helper.py" configure "$work" ${plugins[@]+"${plugins
 cd "$work"
 
 build() { blood build draconis.main -o "$@"; }
-set_lean() { sed -i "s/^pub const LEAN: bool = .*/pub const LEAN: bool = $1/" core/src/Lib/split.blood; }
 
 if [ -z "${BLOOD_SOURCE:-}" ]; then
     cp "$here/package.lock" .
@@ -70,8 +69,4 @@ rounds first.data 2 first
 rounds repeat.data 4
 llvm-profdata merge -o profile.data --weighted-input=1,first.data --weighted-input=100,repeat.data
 
-fast=(--target x86_64-linux-musl --pgo use="$work/profile.data")
-set_lean false
-build "$out/draconis-blood-full" "${fast[@]}"
-set_lean true
-build "$out/draconis-blood" "${fast[@]}"
+build "$out/draconis-blood" --target x86_64-linux-musl --pgo use="$work/profile.data"

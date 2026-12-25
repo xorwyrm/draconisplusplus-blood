@@ -76,11 +76,8 @@ It's for Linux on x86-64, and needs a musl sysroot and `llvm-profdata` from the
 same LLVM version as Clang. With that version's `ld.lld` on `PATH` the program
 starts a little faster still.
 
-It writes two programs; keep them in the same directory. `draconis-blood` is the
-one to run. It leaves out the network code and the SQL engine, and starts
-`draconis-blood-full` in its place when it has to fetch the weather, count RPM or
-Moss packages again, or compile a config in. A static program can't load plugins
-when it runs, so it has only the ones that are compiled in.
+A static program can't load plugins when it runs, so it has only the ones that
+are compiled in.
 
 ### Nix
 
@@ -131,6 +128,8 @@ everything, so it starts about 0.03 ms slower than one from `build-fast.sh`.
 - The box is at most 60 columns wide, and longer values wrap. `max_width` in
   `[ui]` changes that, and `max_width = 0` lifts the limit.
 - Song titles can't send control codes to the terminal.
+- Window managers go by their usual names, such as `KWin` instead of
+  `kwin_wayland_wrapper`.
 - Used memory leaves out the disk cache, which the kernel gives back on demand.
 - `--doctor` also covers the CPU and GPU.
 - Log lines go to stderr, so they never mix with the output.

@@ -178,7 +178,7 @@ priv fn Manager.context_for(mut m: Manager, name: str) -> drac.plugin.Context ne
     if !is_static(name) {
         context.copy_log_level()
         if context.offers_refresh {
-            context.refresh_program = try { .Some(drac.split.full_path()?) } catch { std.sys.IoError { .. } => .None }
+            context.refresh_program = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
         }
     }
     context

@@ -432,8 +432,6 @@ pub fn compositor() -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails 
         }
         name = cleaned
     }
-    // KWin's launcher owns the socket.
-    if name == "kwin_wayland_wrapper" { return "kwin_wayland" }
     name
 }
 

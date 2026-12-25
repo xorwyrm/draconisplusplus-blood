@@ -38,8 +38,6 @@ Any plugin can do the same with `request_background_refresh`.
 `build-fast.sh` adds, roughly in order of what they save:
 
 - A static program: no dynamic linking.
-- Two programs. The one you run has no network code and no SQL engine, and starts
-  the other in its place in the rare runs that need them (`split.blood`).
 - Settings compiled in, so there is no file to find and parse.
 - A profile of the program itself, which puts the code that runs together and
   the rest out of the way.

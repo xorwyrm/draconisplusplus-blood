@@ -56,9 +56,6 @@ pub shareable extern service Sys {
     fn statvfs(path: std.ffi.CStr, mut st: StatVfs) -> i32 fails { std.os.Errno } = "statvfs"
     @target(os: "linux", os: "macos")
     fn getuid() -> u32 = "getuid"
-    /// Replaces the process, keeping its arguments; the errno when it couldn't (`c/become.c`, `c/macos.c`).
-    @target(os: "linux", os: "macos")
-    fn become(path: std.ffi.CStr) -> i32 = "drac_become"
     /// 1 when filled in, 0 when the CPU has no brand string, -1 without CPUID.
     @target(os: "linux")
     fn cpu_brand(mut out: CpuBrand) -> i32 = "drac_cpu_brand"

@@ -107,7 +107,7 @@ pub fn Context.request_background_refresh(ctx: Context, name: str) -> bool needs
     let program = if ctx.refresh_program is .Some(path) {
         path.clone()
     } else {
-        drac.split.full_path() catch { std.sys.IoError { .. } => return false }
+        std.sys.Process.self_path() catch { std.sys.IoError { .. } => return false }
     }
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "--refresh-plugin")
