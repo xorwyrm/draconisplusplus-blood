@@ -4,7 +4,7 @@ namespace draconis.completions
 /// The script for `bash`, `zsh`, `fish` or `powershell`.
 pub fn script(shell: str) -> str fails { drac.Error } {
     if shell == "bash" { return r#"
-_draconis++_completions() {
+_draconis_completions() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local opts="-V --verbose -d --doctor -l --log-level --clear-cache --lang --ignore-cache --no-ascii --width --format --compact --logo-path --logo-protocol --logo-width --logo-height --version --help --benchmark --show-config-path --generate-completions --list-plugins --plugin-info"
 
@@ -27,11 +27,11 @@ _draconis++_completions() {
             ;;
     esac
 }
-complete -F _draconis++_completions draconis++
+complete -F _draconis_completions draconis
 "# }
-    if shell == "zsh" { return r#"#compdef draconis++
+    if shell == "zsh" { return r#"#compdef draconis
 
-_draconis++() {
+_draconis() {
     local -a opts
     opts=(
         '-V[Enable verbose logging]'
@@ -62,39 +62,39 @@ _draconis++() {
     _arguments $opts
 }
 
-if [[ "$funcstack[1]" == _draconis++ ]]; then
-    _draconis++ "$@"
+if [[ "$funcstack[1]" == _draconis ]]; then
+    _draconis "$@"
 else
-    compdef _draconis++ draconis++
+    compdef _draconis draconis
 fi
 "# }
     if shell == "fish" { return r#"
-# Fish completions for draconis++
-complete -c draconis++ -s V -l verbose -d 'Enable verbose logging'
-complete -c draconis++ -s d -l doctor -d 'Reports any failed readouts'
-complete -c draconis++ -s l -l log-level -x -a 'trace debug info warn error' -d 'Set minimum log level'
-complete -c draconis++ -l clear-cache -d 'Clears the cache'
-complete -c draconis++ -l lang -x -a 'en es fr de' -d 'Set language'
-complete -c draconis++ -l ignore-cache -d 'Ignore cache for this run'
-complete -c draconis++ -l no-ascii -d 'Disable ASCII art'
-complete -c draconis++ -l width -x -d 'Lay out for this terminal width (0 disables adaptation)'
-complete -c draconis++ -l format -x -a 'json json-pretty yaml markdown' -d 'Output format'
-complete -c draconis++ -l compact -x -d 'Single-line output with template'
-complete -c draconis++ -l logo-path -r -d 'Path to logo image'
-complete -c draconis++ -l logo-protocol -x -a 'kitty kitty-direct iterm2' -d 'Logo protocol'
-complete -c draconis++ -l logo-width -x -d 'Logo width in pixels'
-complete -c draconis++ -l logo-height -x -d 'Logo height in pixels'
-complete -c draconis++ -l version -d 'Show version info'
-complete -c draconis++ -l help -d 'Show help message'
-complete -c draconis++ -l benchmark -d 'Show timing for each data source'
-complete -c draconis++ -l show-config-path -d 'Display config file location'
-complete -c draconis++ -l generate-completions -x -a 'bash zsh fish powershell' -d 'Generate shell completions'
-complete -c draconis++ -l list-plugins -d 'List all available plugins'
-complete -c draconis++ -l plugin-info -x -d 'Show detailed plugin information'
+# Fish completions for draconis
+complete -c draconis -s V -l verbose -d 'Enable verbose logging'
+complete -c draconis -s d -l doctor -d 'Reports any failed readouts'
+complete -c draconis -s l -l log-level -x -a 'trace debug info warn error' -d 'Set minimum log level'
+complete -c draconis -l clear-cache -d 'Clears the cache'
+complete -c draconis -l lang -x -a 'en es fr de' -d 'Set language'
+complete -c draconis -l ignore-cache -d 'Ignore cache for this run'
+complete -c draconis -l no-ascii -d 'Disable ASCII art'
+complete -c draconis -l width -x -d 'Lay out for this terminal width (0 disables adaptation)'
+complete -c draconis -l format -x -a 'json json-pretty yaml markdown' -d 'Output format'
+complete -c draconis -l compact -x -d 'Single-line output with template'
+complete -c draconis -l logo-path -r -d 'Path to logo image'
+complete -c draconis -l logo-protocol -x -a 'kitty kitty-direct iterm2' -d 'Logo protocol'
+complete -c draconis -l logo-width -x -d 'Logo width in pixels'
+complete -c draconis -l logo-height -x -d 'Logo height in pixels'
+complete -c draconis -l version -d 'Show version info'
+complete -c draconis -l help -d 'Show help message'
+complete -c draconis -l benchmark -d 'Show timing for each data source'
+complete -c draconis -l show-config-path -d 'Display config file location'
+complete -c draconis -l generate-completions -x -a 'bash zsh fish powershell' -d 'Generate shell completions'
+complete -c draconis -l list-plugins -d 'List all available plugins'
+complete -c draconis -l plugin-info -x -d 'Show detailed plugin information'
 "# }
     if shell == "powershell" || shell == "pwsh" { return r#"
-# PowerShell completions for draconis++
-Register-ArgumentCompleter -CommandName draconis++ -ScriptBlock {
+# PowerShell completions for draconis
+Register-ArgumentCompleter -CommandName draconis -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $options = @(

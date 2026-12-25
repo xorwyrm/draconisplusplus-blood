@@ -12,7 +12,7 @@ self: {
     // lib.optionalAttrs (cfg.staticPlugins != null) {inherit (cfg) staticPlugins;});
 in {
   options.programs.draconis-blood = {
-    enable = lib.mkEnableOption "Draconis++ in Blood, as `draconis-blood` and `draconis++`";
+    enable = lib.mkEnableOption "Draconis++ in Blood, as `draconis`";
 
     settings = lib.mkOption {
       type = lib.types.nullOr (pkgs.formats.toml {}).type;

@@ -57,7 +57,7 @@
  *
  * DracPluginStart's `context_json` is the JSON of drac.plugin.Context:
  *   {"config_dir":"...","cache_dir":"...","data_dir":"...","refreshing":false,
- *    "offers_refresh":true,"refresh_program":"/usr/bin/draconis-blood","log_level":"info"}
+ *    "offers_refresh":true,"refresh_program":"/usr/bin/draconis","log_level":"info"}
  *   `log_level` is the least important level the host shows: trace, debug, info, warn or error.
  */
 

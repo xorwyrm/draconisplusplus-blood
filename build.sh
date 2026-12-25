@@ -52,9 +52,9 @@ if [ -n "$config" ]; then
     ./plain --bake-config "$config" core/src/CLI/baked.blood
 fi
 build() { blood build "$@" --release ${target[@]+"${target[@]}"}; }
-build draconis.main -o "$out/bin/draconis-blood$exe"
+build draconis.main -o "$out/bin/draconis$exe"
 # macOS 15.4 and newer only tell programs signed as Apple's what is playing.
-[ $system != darwin ] || codesign --force -s - --identifier com.apple.draconisplusplus "$out/bin/draconis-blood"
+[ $system != darwin ] || codesign --force -s - --identifier com.apple.draconisplusplus "$out/bin/draconis"
 for module in modules/*/; do
     [ -d "$module" ] || continue
     name=$(basename "$module")

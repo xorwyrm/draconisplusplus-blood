@@ -26,7 +26,7 @@ Visual Studio's C++ tools, and Git Bash for `build.sh`.
 
 ```sh
 blood pkg fetch
-blood build draconis.main -o draconis-blood
+blood build draconis.main -o draconis
 blood test
 ```
 
@@ -36,7 +36,7 @@ signed to be told what is playing:
 
 ```sh
 ./build.sh --static weather,now_playing --plugins ~/draconis-plugins out
-DRAC_PLUGIN_PATH=out/lib/draconis++/plugins out/bin/draconis-blood
+DRAC_PLUGIN_PATH=out/lib/draconis++/plugins out/bin/draconis
 ```
 
 Without `--static`, every plugin is compiled in except `container_info`, which
@@ -81,9 +81,8 @@ are compiled in.
 
 ### Nix
 
-The flake builds the fastest version for x86-64 Linux, as `draconis-blood` and
-also as `draconis++`, so don't install it next to the C++ program. Its Home
-Manager module compiles your settings in:
+The flake builds the fastest version for x86-64 Linux. The command is
+`draconis`. Its Home Manager module compiles your settings in:
 
 ```nix
 imports = [inputs.draconisplusplus-blood.homeModules.default];

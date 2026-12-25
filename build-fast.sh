@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the fastest draconis-blood for this machine: static, with a config.toml compiled in, tuned by
+# Builds the fastest draconis for this machine: static, with a config.toml compiled in, tuned by
 # a profile of itself.
 #
 #   ./build-fast.sh [--static NAME,...] [--plugins DIR]... CONFIG.toml OUTDIR
@@ -69,4 +69,4 @@ rounds first.data 2 first
 rounds repeat.data 4
 llvm-profdata merge -o profile.data --weighted-input=1,first.data --weighted-input=100,repeat.data
 
-build "$out/draconis-blood" --target x86_64-linux-musl --pgo use="$work/profile.data"
+build "$out/draconis" --target x86_64-linux-musl --pgo use="$work/profile.data"

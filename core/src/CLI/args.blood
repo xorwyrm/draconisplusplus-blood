@@ -38,8 +38,8 @@ pub enum Parsed {
 
 pub const VERSION: str = "0.1.0"
 
-/// `draconis++ 0.1.0 (blood)`.
-pub fn version_text() -> str { "draconis++ 0.1.0 (blood)" }
+/// `draconis 0.1.0 (blood)`.
+pub fn version_text() -> str { "draconis 0.1.0 (blood)" }
 
 @derive(Copy)
 priv enum Kind {
@@ -100,7 +100,7 @@ priv const SPECS: [Spec; 21] = [
 
 priv fn help_text() -> str {
     let out = std.text.with_capacity(2400)
-    out.push("Usage: draconis++")
+    out.push("Usage: draconis")
     for i in 0..SPECS.len() {
         out.push(" [")
         if SPECS[i].short.len() > 0 { out.push(SPECS[i].short) } else { out.push(SPECS[i].long) }

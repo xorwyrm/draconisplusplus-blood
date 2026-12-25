@@ -67,15 +67,13 @@ in
       runHook postBuild
     '';
 
-    # Also under the name of the program it replaces.
     installPhase = ''
       runHook preInstall
       cp -r out $out
-      ln -s draconis-blood $out/bin/draconis++
-      installShellCompletion --cmd draconis++ \
-        --bash <(out/bin/draconis-blood --generate-completions bash) \
-        --fish <(out/bin/draconis-blood --generate-completions fish) \
-        --zsh <(out/bin/draconis-blood --generate-completions zsh)
+      installShellCompletion --cmd draconis \
+        --bash <(out/bin/draconis --generate-completions bash) \
+        --fish <(out/bin/draconis --generate-completions fish) \
+        --zsh <(out/bin/draconis --generate-completions zsh)
       runHook postInstall
     '';
 
@@ -87,7 +85,7 @@ in
 
     meta = {
       description = "System information tool, Draconis++ rewritten in Blood";
-      mainProgram = "draconis-blood";
+      mainProgram = "draconis";
       platforms = ["x86_64-linux"];
     };
   }

@@ -90,7 +90,7 @@ test "equals form is rejected like the C++ parser" {
 
 test "help action" {
     let help = print_of(["--help"])?
-    assert help.starts_with("Usage: draconis++ ")
+    assert help.starts_with("Usage: draconis ")
     assert help.ends_with("Generate shell completion script. Supported shells: bash, zsh, fish, powershell.\n\n")
     let short = print_of(["-h"])?
     assert short == help
@@ -98,10 +98,10 @@ test "help action" {
 
 test "version action" {
     let version = print_of(["--version"])?
-    assert version == "draconis++ 0.1.0 (blood)\n"
+    assert version == "draconis 0.1.0 (blood)\n"
     let short = print_of(["-v"])?
     assert short == version
-    assert version_text() == "draconis++ 0.1.0 (blood)"
+    assert version_text() == "draconis 0.1.0 (blood)"
 }
 
 test "aliases and last value wins" {
@@ -217,11 +217,11 @@ test "values are consumed even when they look like flags" {
 
 test "first help or version token wins" {
     let help_first = print_of(["--help", "--nope"])?
-    assert help_first.starts_with("Usage: draconis++ ")
+    assert help_first.starts_with("Usage: draconis ")
     let version_first = print_of(["-v", "-h"])?
-    assert version_first == "draconis++ 0.1.0 (blood)\n"
+    assert version_first == "draconis 0.1.0 (blood)\n"
     let help_over_version = print_of(["-h", "-v"])?
-    assert help_over_version.starts_with("Usage: draconis++ ")
+    assert help_over_version.starts_with("Usage: draconis ")
     let (code, msg) = err_of(["--nope", "--help"])
     assert code is .InvalidArgument
     assert msg == "Unknown argument: --nope"

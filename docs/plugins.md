@@ -25,7 +25,7 @@ for no plugins at all):
 
 ```sh
 ./build.sh --plugins ~/draconis-plugins --static weather out
-DRAC_PLUGIN_PATH=out/lib/draconis++/plugins out/bin/draconis-blood --list-plugins
+DRAC_PLUGIN_PATH=out/lib/draconis++/plugins out/bin/draconis --list-plugins
 ```
 
 You can give `--plugins` more than once. Two plugins can't have the same name.
