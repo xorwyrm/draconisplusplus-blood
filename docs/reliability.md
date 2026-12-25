@@ -41,7 +41,7 @@ cache directory, and settings such as API keys aren't written to it.
 | Linux, ARM | Should work; not tested |
 | macOS, Apple silicon | Tested |
 | macOS, Intel | Tested without a playing track or a battery |
-| Windows, x64 | Tested on Windows Server 2022 and 2025 for every change, but not with a battery, several displays or WSL containers; a playing track and a VPN only on compatible systems |
+| Windows, x64 | Tested on Windows Server 2022 and 2025, but not with a battery, several displays or WSL containers; a playing track and a VPN only on compatible systems |
 | Windows, ARM | Not tested |
 | BSD, Haiku, SerenityOS | Not possible: Blood doesn't build for them |
 
