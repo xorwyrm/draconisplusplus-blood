@@ -6,20 +6,8 @@ self: {
   ...
 }: let
   cfg = config.programs.draconis-blood;
-
-  # The C++ module writes `autoWrap` in layout rows, config.toml `auto_wrap`.
-  renameRow = row:
-    removeAttrs row ["autoWrap"]
-    // lib.optionalAttrs (row ? autoWrap) {auto_wrap = row.autoWrap;};
-  renameGroup = group: group // lib.optionalAttrs (group ? rows) {rows = map renameRow group.rows;};
-  settings =
-    if cfg.settings ? ui.layout
-    then cfg.settings // {ui = cfg.settings.ui // {layout = map renameGroup cfg.settings.ui.layout;};}
-    else cfg.settings;
-
   package = cfg.package.override ({
-      inherit settings;
-      inherit (cfg) pluginMode pluginDirs pluginPackages;
+      inherit (cfg) settings pluginMode pluginDirs pluginPackages;
     }
     // lib.optionalAttrs (cfg.staticPlugins != null) {inherit (cfg) staticPlugins;});
 in {
@@ -32,8 +20,6 @@ in {
       description = ''
         What config.toml would hold, compiled into the program. Left out, the program reads
         `~/.config/draconis++/config.toml`. API keys given here end up in the Nix store.
-
-        A layout written for the C++ module works here too: rows may say `autoWrap` for `auto_wrap`.
       '';
       example = lib.literalExpression ''
         {
