@@ -18,8 +18,6 @@ pub struct Logo {
     pub height: u64
 }
 
-const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
-
 /// A positive decimal integer from `raw`.
 priv fn env_dim_value(raw: str) -> Option<u64> {
     if raw.len() == 0 { return .None }
@@ -62,94 +60,56 @@ pub fn term_size(override_cols: Option<u64>) -> TermSize needs { std.sys.Env, st
 }
 
 /// The configured image, or `None` when there isn't one or the terminal can't draw it.
-pub fn image(cfg: draconis.config.Logo, suggested_height: u64) -> Option<Logo> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+pub fn image(cfg: draconis.config.Logo) -> Option<Logo> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.Log } {
     // As in the C++ program: terminals on Windows generally don't draw images.
     if std.os.target() is .Windows { return .None }
     let .Some(path) = cfg.path else { return .None }
     if !supports_inline_images(cfg.protocol) { return .None }
-    let has_explicit: bool = cfg.width.is_some() || cfg.height.is_some()
-    let logo_width_px: u64 = 0
-    if cfg.width is .Some(w) { logo_width_px = w.to_u64() }
-    let logo_height_px: u64 = 0
-    if cfg.height is .Some(h) { logo_height_px = h.to_u64() }
+    let width_px: u64 = if cfg.width is .Some(w) { w.to_u64() } else { 0 }
+    let height_px: u64 = if cfg.height is .Some(h) { h.to_u64() } else { 0 }
+    let sized = width_px > 0 || height_px > 0
 
-    // The kitty-direct protocol sends only the path, so only the header is needed to
-    // measure the image; the others need the whole file for the payload.
-    let bytes: Vec<u8> = if cfg.protocol == .KittyDirect {
-        []
+    let bytes: Vec<u8> = []
+    let frames: Option<draconis.ui.frames.Frames> = .None
+    let natural: (u64, u64) = (0, 0)
+    if cfg.protocol == .Iterm2 {
+        bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+        if draconis.ui.frames.size_of(bytes) is .Some(size) { natural = size }
+    } else if cfg.protocol == .KittyDirect && png_size(path) is .Some(size) {
+        natural = size
     } else {
-        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+        let .Some(loaded) = draconis.ui.frames.load(path, width_px, height_px) else { return .None }
+        natural = loaded.natural
+        frames = .Some(loaded)
     }
-    let img_size: Option<(u64, u64)> = if cfg.protocol == .KittyDirect {
-        probe_header(path)
-    } else if bytes.is_empty() {
-        .None
+    if natural.0 > 0 && natural.1 > 0 {
+        let (w, h) = draconis.ui.frames.fit(natural, width_px, height_px)
+        width_px = w
+        height_px = h
+    }
+
+    let (cell_w, cell_h) = cell_metrics() ?? (10.0, 10.0)
+    let cols: u64 = if width_px > 0 { max1((width_px.to_f64() / cell_w).round().to_u64()) } else { 0 }
+    let rows: u64 = if height_px > 0 { max1((height_px.to_f64() / cell_h).round().to_u64()) } else { 0 }
+    // Without a configured size the terminal takes the image's own.
+    let send_cols = if sized { cols } else { 0 }
+    let send_rows = if sized { rows } else { 0 }
+
+    let sequence = if frames is .Some(f) {
+        let id = std.sys.Clock.wall().ns.to_u64() / 1000 % 4_000_000_000 + 1
+        // Over SSH the terminal can't read this computer's files.
+        if std.sys.Env.var("SSH_CONNECTION") is .Some(_) {
+            let .Some(pixels) = draconis.ui.frames.read_part(f.file, f.start, f.width * f.height * 4) else { return .None }
+            kitty_still(id, f.width, f.height, pixels.view_of(), send_cols, send_rows)
+        } else {
+            kitty_frames(id, f, send_cols, send_rows)
+        }
+    } else if cfg.protocol == .Iterm2 {
+        iterm2(path, bytes, send_cols, send_rows)
     } else {
-        probe_bytes(bytes)
+        kitty_png(path, send_cols, send_rows)
     }
-
-    if img_size is .Some(sz) {
-        let (img_w, img_h) = sz
-        let aspect: f64 = if img_h == 0 { 1.0 } else { img_w.to_f64() / img_h.to_f64() }
-        if logo_width_px == 0 && logo_height_px > 0 {
-            logo_width_px = max1((aspect * logo_height_px.to_f64()).round().to_u64())
-        } else if logo_height_px == 0 && logo_width_px > 0 {
-            logo_height_px = max1((logo_width_px.to_f64() / aspect).round().to_u64())
-        } else if logo_width_px == 0 && logo_height_px == 0 {
-            logo_width_px = img_w
-            logo_height_px = img_h
-        }
-    }
-
-    let send_width_px: u64 = if has_explicit { logo_width_px } else { 0 }
-    let send_height_px: u64 = if has_explicit { logo_height_px } else { 0 }
-    let render_width_px: u64 = logo_width_px
-    let render_height_px: u64 = logo_height_px
-
-    let shift_width_cells: u64 = 0
-    let logo_height_cells: u64 = 0
-    let send_width_cells: u64 = 0
-    let send_height_cells: u64 = 0
-
-    if cell_metrics() is .Some(m) {
-        let (cell_w, cell_h) = m
-        if cell_w > 0.0 && render_width_px > 0 {
-            shift_width_cells = max1((render_width_px.to_f64() / cell_w).round().to_u64())
-        }
-        if cell_h > 0.0 && render_height_px > 0 {
-            logo_height_cells = max1((render_height_px.to_f64() / cell_h).round().to_u64())
-        }
-        if has_explicit {
-            if cell_w > 0.0 && send_width_px > 0 {
-                send_width_cells = max1((send_width_px.to_f64() / cell_w).round().to_u64())
-            }
-            if cell_h > 0.0 && send_height_px > 0 {
-                send_height_cells = max1((send_height_px.to_f64() / cell_h).round().to_u64())
-            }
-        }
-    }
-
-    if shift_width_cells == 0 && render_width_px > 0 { shift_width_cells = max1(render_width_px / 10) }
-    if logo_height_cells == 0 && render_height_px > 0 { logo_height_cells = max1(render_height_px / 10) }
-    if has_explicit {
-        if send_width_cells == 0 && send_width_px > 0 { send_width_cells = max1(send_width_px / 10) }
-        if send_height_cells == 0 && send_height_px > 0 { send_height_cells = max1(send_height_px / 10) }
-    }
-    if shift_width_cells == 0 { shift_width_cells = 24 }
-
-    let .Some(sequence) = build_sequence(cfg.protocol, path, bytes, send_width_cells, send_height_cells, send_width_px, send_height_px) else {
-        return .None
-    }
-    let height: u64 = if logo_height_cells > 0 {
-        logo_height_cells
-    } else if send_height_cells > 0 {
-        send_height_cells
-    } else if render_height_px > 0 {
-        max1(render_height_px / 10)
-    } else {
-        0
-    }
-    .Some(Logo { lines: [], sequence, width: shift_width_cells, height })
+    .Some(Logo { lines: [], sequence, width: if cols > 0 { cols } else { 24 }, height: rows })
 }
 
 priv fn max1(v: u64) -> u64 { if v < 1 { 1 } else { v } }
@@ -194,151 +154,16 @@ priv fn cell_metrics() -> Option<(f64, f64)> needs { std.os.Libc } {
     .None
 }
 
+/// The size of the PNG at `path`; `None` for anything else.
+priv fn png_size(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let .Some(head) = draconis.ui.frames.read_part(path, 0, 24) else { return .None }
+    let b = head.view_of()
+    if b.len() < 24 || !std.bytes.eq(b[0..8], [137, 80, 78, 71, 13, 10, 26, 10]) { return .None }
+    .Some((be32(b, 16), be32(b, 20)))
+}
+
 priv fn be32(b: [u8], off: u64) -> u64 {
     (b[off].to_u64() << 24) | (b[off + 1].to_u64() << 16) | (b[off + 2].to_u64() << 8) | b[off + 3].to_u64()
-}
-
-priv fn png_match(b: [u8]) -> bool {
-    let ok = true
-    for i in 0..8 {
-        if b[i] != PNG_SIG[i] { ok = false }
-    }
-    ok
-}
-
-priv fn is_sof(marker: i32) -> bool {
-    (marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) ||
-        (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)
-}
-
-/// PNG and JPEG dimensions from the full file bytes.
-priv fn probe_bytes(b: [u8]) -> Option<(u64, u64)> {
-    if b.len() < 24 { return .None }
-    if png_match(b) { return .Some((be32(b, 16), be32(b, 20))) }
-    if b[0] == 0xFF && b[1] == 0xD8 { return parse_jpeg_bytes(b) }
-    .None
-}
-
-priv fn parse_jpeg_bytes(b: [u8]) -> Option<(u64, u64)> {
-    let len: u64 = b.len()
-    let pos: u64 = 2
-    while pos < len {
-        let prefix = b[pos]
-        pos += 1
-        if prefix != 0xFF { break }
-        if pos >= len { break }
-        let marker: i32 = b[pos].to_i32()
-        pos += 1
-        while marker == 0xFF {
-            if pos >= len { marker = -1; break }
-            marker = b[pos].to_i32()
-            pos += 1
-        }
-        if marker == 0xD9 || marker == -1 { break }
-        if pos + 2 > len { break }
-        let seg_len = (b[pos].to_u64() << 8) | b[pos + 1].to_u64()
-        pos += 2
-        if seg_len < 2 { break }
-        if is_sof(marker) {
-            if pos + 5 > len { break }
-            let height = (b[pos + 1].to_u64() << 8) | b[pos + 2].to_u64()
-            let width = (b[pos + 3].to_u64() << 8) | b[pos + 4].to_u64()
-            if height > 0 && width > 0 { return .Some((width, height)) }
-            break
-        }
-        pos += seg_len - 2
-    }
-    .None
-}
-
-/// A sliding window over a file descriptor, for JPEG headers larger than one read.
-struct Window {
-    buf: [u8; 4096]
-    start: u64
-    len: u64
-}
-
-priv fn window_fill(bfd: std.os.BorrowedFd, mut w: Window, at: u64) -> bool needs { std.os.Libc } {
-    let n = bfd.pread(mut w.buf, at) catch { std.os.Errno { .. } => return false }
-    w.start = at
-    w.len = n
-    n > 0
-}
-
-priv fn window_byte(bfd: std.os.BorrowedFd, mut w: Window, at: u64) -> Option<u8> needs { std.os.Libc } {
-    if at < w.start || at >= w.start + w.len {
-        if !window_fill(bfd, mut w, at) { return .None }
-    }
-    if at >= w.start + w.len { return .None }
-    .Some(w.buf[at - w.start])
-}
-
-/// PNG and JPEG dimensions from the header of `path`, reading only the bytes the
-/// header needs.
-priv fn probe_header(path: str) -> Option<(u64, u64)> needs { std.sys.Fs, std.os.Libc } {
-    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return .None }
-    defer std.os.close_quiet(move fd)
-    let bfd = std.os.Fd.borrow(fd)
-    let w = Window { buf: [0; 4096], start: 0, len: 0 }
-    let got = bfd.pread(mut w.buf, 0) catch { std.os.Errno { .. } => return .None }
-    w.len = got
-    if got < 24 { return .None }
-    if png_match(w.buf) { return .Some((be32(w.buf, 16), be32(w.buf, 20))) }
-    if w.buf[0] != 0xFF || w.buf[1] != 0xD8 { return .None }
-
-    let pos: u64 = 2
-    while true {
-        let prefix: u8 = match window_byte(bfd, mut w, pos) {
-            .Some(v) => v,
-            .None => break,
-        }
-        pos += 1
-        if prefix != 0xFF { break }
-        let marker: i32 = -1
-        while true {
-            let mb: Option<u8> = window_byte(bfd, mut w, pos)
-            if mb is .None { marker = -1; break }
-            if mb is .Some(b) {
-                pos += 1
-                marker = b.to_i32()
-                if marker != 0xFF { break }
-            }
-        }
-        if marker == 0xD9 || marker == -1 { break }
-        let l0: u8 = match window_byte(bfd, mut w, pos) {
-            .Some(v) => v,
-            .None => break,
-        }
-        pos += 1
-        let l1: u8 = match window_byte(bfd, mut w, pos) {
-            .Some(v) => v,
-            .None => break,
-        }
-        pos += 1
-        let seg_len = (l0.to_u64() << 8) | l1.to_u64()
-        if seg_len < 2 { break }
-        if is_sof(marker) {
-            let sof: [u8; 5] = [0; 5]
-            let ok = true
-            let i: u64 = 0
-            while i < 5 && ok {
-                if window_byte(bfd, mut w, pos) is .Some(bb) {
-                    sof[i] = bb
-                    pos += 1
-                    i += 1
-                } else {
-                    ok = false
-                }
-            }
-            if !ok { break }
-            let height = (sof[1].to_u64() << 8) | sof[2].to_u64()
-            let width = (sof[3].to_u64() << 8) | sof[4].to_u64()
-            if height > 0 && width > 0 { return .Some((width, height)) }
-            break
-        }
-        pos += seg_len - 2
-    }
-    .None
 }
 
 /// The path component after the last slash, as `std::filesystem::path::filename`.
@@ -349,83 +174,91 @@ priv fn filename(path: str) -> str {
     if start > 0 { path[start..end].clone() } else { path.clone() }
 }
 
-priv fn build_sequence(protocol: draconis.config.LogoProtocol, path: str, bytes: Vec<u8>, width_cells: u64, height_cells: u64, width_px: u64, height_px: u64) -> Option<str> {
-    if protocol == .KittyDirect {
-        let path_bytes = std.bytes.of_str(path)
-        let seq = std.text.with_capacity(48 + std.enc.base64_encoded_len(path_bytes.len(), .Standard))
-        std.text.push(mut seq, "\x1b_Ga=T,f=100,t=f")
-        if width_cells > 0 {
-            std.text.push(mut seq, ",c=")
-            std.text.push_u64(mut seq, width_cells)
-        } else if width_px > 0 {
-            std.text.push(mut seq, ",s=")
-            std.text.push_u64(mut seq, width_px)
-        }
-        if height_cells > 0 {
-            std.text.push(mut seq, ",r=")
-            std.text.push_u64(mut seq, height_cells)
-        } else if height_px > 0 {
-            std.text.push(mut seq, ",v=")
-            std.text.push_u64(mut seq, height_px)
-        }
-        std.text.push(mut seq, ",C=1;")
-        std.enc.push_base64(mut seq, path_bytes, path_bytes.len(), .Standard)
-        std.text.push(mut seq, "\x1b\\")
-        return .Some(seq)
-    }
+priv fn push_field(mut out: str, name: str, value: u64) {
+    out.push(name)
+    std.text.push_u64(mut out, value)
+}
 
-    if bytes.is_empty() { return .None }
+/// The size in cells, and that the cursor stays where it is.
+priv fn push_placement(mut out: str, cols: u64, rows: u64) {
+    if cols > 0 { push_field(mut out, ",c=", cols) }
+    if rows > 0 { push_field(mut out, ",r=", rows) }
+    out.push(",C=1")
+}
 
-    if protocol == .Iterm2 {
-        let name = filename(path)
-        let seq = std.text.with_capacity(64 + std.enc.base64_encoded_len(bytes.len(), .Standard) + std.enc.base64_encoded_len(name.len(), .Standard))
-        std.text.push(mut seq, "\x1b]1337;File=inline=1;size=")
-        std.text.push_u64(mut seq, bytes.len())
-        if name.len() > 0 {
-            let name_bytes = std.bytes.of_str(name)
-            std.text.push(mut seq, ";name=")
-            std.enc.push_base64(mut seq, name_bytes, name_bytes.len(), .Standard)
-        }
-        if width_cells > 0 {
-            std.text.push(mut seq, ";width=")
-            std.text.push_u64(mut seq, width_cells)
-        } else if width_px > 0 {
-            std.text.push(mut seq, ";width=")
-            std.text.push_u64(mut seq, width_px)
-            std.text.push(mut seq, "px")
-        }
-        if height_cells > 0 {
-            std.text.push(mut seq, ";height=")
-            std.text.push_u64(mut seq, height_cells)
-        } else if height_px > 0 {
-            std.text.push(mut seq, ";height=")
-            std.text.push_u64(mut seq, height_px)
-            std.text.push(mut seq, "px")
-        }
-        std.text.push(mut seq, ";preserveAspectRatio=1:")
-        std.enc.push_base64(mut seq, bytes, bytes.len(), .Standard)
-        std.text.push(mut seq, "\x07")
-        return .Some(seq)
-    }
+/// Has the terminal read a PNG by itself.
+priv fn kitty_png(path: str, cols: u64, rows: u64) -> str {
+    let out = "\x1b_Ga=T,f=100,t=f"
+    push_placement(mut out, cols, rows)
+    out.push(";")
+    std.enc.push_base64(mut out, std.bytes.of_str(path), path.len(), .Standard)
+    out.push("\x1b\\")
+    out
+}
 
-    let seq = std.text.with_capacity(48 + std.enc.base64_encoded_len(bytes.len(), .Standard))
-    std.text.push(mut seq, "\x1b_Ga=T,f=100")
-    if width_cells > 0 {
-        std.text.push(mut seq, ",c=")
-        std.text.push_u64(mut seq, width_cells)
-    } else if width_px > 0 {
-        std.text.push(mut seq, ",s=")
-        std.text.push_u64(mut seq, width_px)
+/// Has the terminal read every frame from the cached file, and play them.
+priv fn kitty_frames(id: u64, f: draconis.ui.frames.Frames, cols: u64, rows: u64) -> str {
+    let file = ""
+    std.enc.push_base64(mut file, std.bytes.of_str(f.file), f.file.len(), .Standard)
+    let size = f.width * f.height * 4
+    let out = std.text.with_capacity(256 + f.delays_ms.len() * (96 + file.len()))
+    for n in 0..f.delays_ms.len() {
+        // `q=2`: no replies, which the shell would take for typing.
+        push_field(mut out, if n == 0 { "\x1b_Ga=T,q=2,f=32,t=f,i=" } else { "\x1b_Ga=f,q=2,f=32,t=f,i=" }, id)
+        push_field(mut out, ",s=", f.width)
+        push_field(mut out, ",v=", f.height)
+        push_field(mut out, ",S=", size)
+        push_field(mut out, ",O=", f.start + n * size)
+        if n == 0 { push_placement(mut out, cols, rows) } else { push_field(mut out, ",z=", f.delays_ms[n]) }
+        out.push(";")
+        out.push(file)
+        out.push("\x1b\\")
     }
-    if height_cells > 0 {
-        std.text.push(mut seq, ",r=")
-        std.text.push_u64(mut seq, height_cells)
-    } else if height_px > 0 {
-        std.text.push(mut seq, ",v=")
-        std.text.push_u64(mut seq, height_px)
+    if f.delays_ms.len() > 1 {
+        push_field(mut out, "\x1b_Ga=a,q=2,r=1,i=", id)
+        push_field(mut out, ",z=", f.delays_ms[0])
+        // `s=3,v=1`: play, forever.
+        push_field(mut out, "\x1b\\\x1b_Ga=a,q=2,s=3,v=1,i=", id)
+        out.push("\x1b\\")
     }
-    std.text.push(mut seq, ",C=1;")
-    std.enc.push_base64(mut seq, bytes, bytes.len(), .Standard)
-    std.text.push(mut seq, "\x1b\\")
-    .Some(seq)
+    out
+}
+
+/// The most bytes in one command: 4096 of base64.
+priv const PIECE: u64 = 3072
+
+/// Sends one frame itself, in pieces as the protocol asks.
+pub fn kitty_still(id: u64, width: u64, height: u64, pixels: [u8], cols: u64, rows: u64) -> str {
+    let out = std.text.with_capacity(128 + pixels.len() / PIECE * 16 + std.enc.base64_encoded_len(pixels.len(), .Standard))
+    push_field(mut out, "\x1b_Ga=T,q=2,f=32,i=", id)
+    push_field(mut out, ",s=", width)
+    push_field(mut out, ",v=", height)
+    push_placement(mut out, cols, rows)
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + PIECE, pixels.len())
+        out.push(if end < pixels.len() { ",m=1;" } else { ",m=0;" })
+        std.enc.push_base64(mut out, pixels[at..end], end - at, .Standard)
+        out.push("\x1b\\")
+        if end == pixels.len() { break }
+        at = end
+        out.push("\x1b_Gq=2")
+    }
+    out
+}
+
+priv fn iterm2(path: str, bytes: Vec<u8>, cols: u64, rows: u64) -> str {
+    let name = filename(path)
+    let out = std.text.with_capacity(96 + std.enc.base64_encoded_len(bytes.len(), .Standard) + std.enc.base64_encoded_len(name.len(), .Standard))
+    push_field(mut out, "\x1b]1337;File=inline=1;size=", bytes.len())
+    if name.len() > 0 {
+        out.push(";name=")
+        std.enc.push_base64(mut out, std.bytes.of_str(name), name.len(), .Standard)
+    }
+    if cols > 0 { push_field(mut out, ";width=", cols) }
+    if rows > 0 { push_field(mut out, ";height=", rows) }
+    out.push(";preserveAspectRatio=1:")
+    std.enc.push_base64(mut out, bytes, bytes.len(), .Standard)
+    out.push("\x07")
+    out
 }

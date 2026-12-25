@@ -1,0 +1,22 @@
+namespace draconis.ui.logo_tests
+
+test "a logo sent to the terminal comes in pieces it accepts" {
+    let pixels: Vec<u8> = Vec.filled(40 * 40 * 4, 7)
+    let out = draconis.ui.logo.kitty_still(5, 40, 40, pixels, 4, 2)
+    let commands = out.split("\x1b\\")
+    assert commands[0].starts_with("\x1b_Ga=T,q=2,f=32,i=5,s=40,v=40,c=4,r=2,C=1,m=1;")
+    let payload: u64 = 0
+    for n in 0..commands.len() - 1 {
+        let start = commands[n].find(";")? + 1
+        assert commands[n].len() - start <= 4096
+        assert commands[n][0..start].contains("m=0;") == (n == commands.len() - 2)
+        payload += commands[n].len() - start
+    }
+    assert payload == std.enc.base64_encoded_len(pixels.len(), .Standard)
+}
+
+test "a missing side of the logo keeps its shape" {
+    assert draconis.ui.frames.fit((400, 200), 100, 0) == (100, 50)
+    assert draconis.ui.frames.fit((400, 200), 0, 100) == (200, 100)
+    assert draconis.ui.frames.fit((400, 200), 0, 0) == (400, 200)
+}

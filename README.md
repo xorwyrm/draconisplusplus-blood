@@ -126,6 +126,8 @@ everything, so it starts about 0.03 ms slower than one from `build-fast.sh`.
 - A weather service's error reply is reported as an error, not as 0 degrees.
 - The box is at most 60 columns wide, and longer values wrap. `max_width` in
   `[ui]` changes that, and `max_width = 0` lifts the limit.
+- With the `kitty` and `kitty-direct` protocols, the logo can be a GIF, which
+  plays, or a JPEG, WebP or BMP, not only a PNG. Over SSH it's a still image.
 - Song titles can't send control codes to the terminal.
 - Window managers go by their usual names, such as `KWin` instead of
   `kwin_wayland_wrapper`.

@@ -1,0 +1,139 @@
+/// Images for the kitty protocol, decoded and scaled once. After that the terminal reads the pixels from
+/// the cached file by itself, so even a long animation takes only a few kilobytes of output.
+///
+/// The file is a line of JSON, `Head`, and then the frames as RGBA.
+namespace draconis.ui.frames
+
+priv const FILE: str = "logo"
+/// A longer animation ends early: terminals keep the frames of every logo on the screen in memory.
+priv const MAX_BYTES: u64 = 134_217_728
+/// GIFs have a chunk for every 255 bytes.
+priv const CAPS: image.Caps = image.Caps { max_chunks: 1_000_000 }
+
+@derive(std.Json)
+priv struct Head {
+    /// The image and size the frames were made for.
+    key: str
+    width: u64
+    height: u64
+    natural_width: u64
+    natural_height: u64
+    delays_ms: Vec<u64>
+}
+
+pub struct Frames {
+    pub file: str
+    /// Where the first frame starts in `file`.
+    pub start: u64
+    pub width: u64
+    pub height: u64
+    /// The size of the original.
+    pub natural: (u64, u64)
+    /// How long each frame shows; one for a still image.
+    pub delays_ms: Vec<u64>
+}
+
+/// The size of the image in `bytes`.
+pub fn size_of(bytes: [u8]) -> Option<(u64, u64)> {
+    let .Some(header) = image.probe(bytes, CAPS) else { return .None }
+    .Some((header.w.to_u64(), header.h.to_u64()))
+}
+
+/// `width` and `height`, where 0 stands for whatever keeps the shape of the `natural` size.
+pub fn fit(natural: (u64, u64), width: u64, height: u64) -> (u64, u64) {
+    let (w, h) = natural
+    if width == 0 && height == 0 { return (w, h) }
+    let aspect: f64 = if h == 0 { 1.0 } else { w.to_f64() / h.to_f64() }
+    if width == 0 { return (std.num.max((aspect * height.to_f64()).round().to_u64(), 1), height) }
+    if height == 0 { return (width, std.num.max((width.to_f64() / aspect).round().to_u64(), 1)) }
+    (width, height)
+}
+
+/// The frames of the image at `path` for a logo of `width` by `height` pixels.
+pub fn load(path: str, width: u64, height: u64) -> Option<Frames> needs { std.sys.Fs, std.sys.Env, std.Log } {
+    let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => st
+        .Err(_) => {
+            std.Log.log(.Warn, "logo", "Can't read the logo $path")
+            return .None
+        }
+    }
+    let key = "$path:${st.len}:${st.changed.ns}:$width:$height"
+    let dir = drac.cache.Cache.persistent_dir()
+    let file = std.path.join(dir, FILE)
+    if stored(file, key) is .Some(frames) { return .Some(frames) }
+    try {
+        let bytes = convert(path, key, width, height)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(file, bytes)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.Log.log(.Warn, "logo", "Can't decode the logo $path")
+            return .None
+        },
+        std.sys.IoError { kind, .. } => {
+            std.Log.log(.Warn, "logo", "Can't convert the logo $path: ${kind.message()}")
+            return .None
+        },
+    }
+    stored(file, key)
+}
+
+/// `count` bytes of `file` from `at`.
+pub fn read_part(file: str, at: u64, count: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .Read) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(count)
+    let _ = std.sys.Fs.read_at(fd, at, count, mut bytes) catch { std.sys.IoError { .. } => return .None }
+    .Some(bytes)
+}
+
+/// What `file` holds, if that was made for `key`.
+priv fn stored(file: str, key: str) -> Option<Frames> needs { std.sys.Fs } {
+    let .Some(bytes) = read_part(file, 0, 65_536) else { return .None }
+    let end = std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), '\n')
+    if end >= bytes.len() { return .None }
+    let head: Head = std.json.Cursor.new(bytes.view_of()[0..end]).decode<Head>() catch { std.json.Bad { .. } => return .None }
+    if head.key != key || head.delays_ms.is_empty() { return .None }
+    .Some(Frames {
+        file: file.clone(),
+        start: end + 1,
+        width: head.width,
+        height: head.height,
+        natural: (head.natural_width, head.natural_height),
+        delays_ms: head.delays_ms.clone(),
+    })
+}
+
+priv fn convert(path: str, key: str, width: u64, height: u64) -> Vec<u8> needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let header = image.inspect(bytes, CAPS)?
+    let natural = (header.w.to_u64(), header.h.to_u64())
+    let (fit_w, fit_h) = fit(natural, width, height)
+    // The terminal enlarges a small image by itself.
+    let w = std.num.min(fit_w, natural.0).to_u32()
+    let h = std.num.min(fit_h, natural.1).to_u32()
+
+    let pixels: Vec<u8> = []
+    let delays: Vec<u64> = []
+    if header.format == .Gif {
+        let reader = image.gif_open(bytes, CAPS)?
+        while pixels.len() < MAX_BYTES && image.gif_next(bytes, mut reader)? is .Some(frame) {
+            let scaled = image.resample(reader.frame, w, h, .Bicubic)?
+            pixels.append_copy(scaled.pixels)
+            // Like browsers, which don't believe in more than 50 frames a second.
+            delays.push(if frame.delay_ms <= 10 { 100 } else { frame.delay_ms.to_u64() })
+        }
+    } else {
+        let scaled = image.resample(image.decode(bytes, CAPS)?, w, h, .Bicubic)?
+        pixels.append_copy(scaled.pixels)
+        delays.push(0)
+    }
+
+    let head = std.json.encode(Head { key: key.clone(), width: w.to_u64(), height: h.to_u64(), natural_width: natural.0, natural_height: natural.1, delays_ms: delays })
+    let out: Vec<u8> = Vec.with_capacity(head.len() + 1 + pixels.len())
+    out.append_copy(std.bytes.of_str(head))
+    out.push('\n')
+    out.append_copy(pixels)
+    out
+}

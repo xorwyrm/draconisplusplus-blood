@@ -200,7 +200,7 @@ priv fn dispatch(opts: draconis.args.Options) -> u8 needs { drac.Rt } {
     let logo: Option<draconis.ui.logo.Logo> = if opts.no_ascii {
         .None
     } else {
-        draconis.ui.logo.image(cfg.logo, 0)
+        draconis.ui.logo.image(cfg.logo)
     }
     let size: draconis.ui.logo.TermSize = if cfg.responsive {
         draconis.ui.logo.term_size(opts.width)
